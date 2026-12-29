@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="62" viewBox="0 0 360 62">
+<rect width="360" height="62" rx="13" fill="#096348"/>
+<path d="M33 17v21m-9-9 9 9 9-9M20 39v6h26v-6" fill="none" stroke="white" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="64" y="39" font-family="Microsoft YaHei, sans-serif" font-size="21" font-weight="bold" fill="white">下载 Windows 版</text>
+<rect x="245" y="15" width="99" height="32" rx="8" fill="#d4ffec"/>
+<text x="294" y="36" text-anchor="middle" font-family="sans-serif" font-size="15" font-weight="bold" fill="#094732">x64 · ZIP</text>
+</svg>

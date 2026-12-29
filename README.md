@@ -1,39 +1,57 @@
-# 小白媒体工坊
+<div align="center">
+  <img src="assets/xiaobai-logo.png" width="86" alt="桌面小白">
+  <h1>小白媒体工坊 4.0</h1>
+  <p>把图片、视频和 Live Photo 拖进同一个窗口，分类型设置，一次批量转换。</p>
+  <p><b>本地离线处理　·　保留原件　·　免安装</b></p>
+  <a href="https://github.com/Muss520/xiaobai-media-forge/releases/latest/download/Xiaobai-Media-Forge-Windows-x64.zip"><img src="docs/screenshots/download.svg" width="360" alt="下载 Windows 免安装版 ZIP"></a>
+  <p>Windows 10 / 11 x64　·　v4.0.0　·　约 195 MB</p>
+  <p><a href="https://github.com/Muss520/xiaobai-media-forge/releases/latest/download/Xiaobai-Media-Forge-Windows-x64.zip"><b>直接下载最新版</b></a>　·　<a href="https://github.com/Muss520/xiaobai-media-forge/releases">版本记录</a>　·　<a href="docs/使用说明.txt">完整使用说明</a></p>
+</div>
 
-![小白媒体工坊](assets/xiaobai-logo.png)
+> **第一次使用**　完整解压 ZIP，打开 MediaForge 文件夹，双击「小白媒体工坊.exe」。请保留同目录的 _internal 文件夹。无需登录，也无需另装 Python 或 FFmpeg。
 
-面向 Windows 10/11 x64 的离线媒体工具，提供图片、视频与 Live Photo 处理，以及可以拖入文件的桌面小白。
+## 一次处理整个文件夹
 
-当前版本：**4.0.0**。
+拖入旅行照片、视频和实况照片，按文件名或类型筛选。只想转换其中几张时，选中它们，点击「仅处理选中」。
 
-## 下载与启动
+| ① 拖入文件或文件夹 | ② 为每种素材选择输出格式 |
+| :---: | :---: |
+| ![小白模式添加文件](docs/screenshots/01.png) | ![视频、图片和实况照片混合转换](docs/screenshots/02.png) |
 
-前往 [Releases 下载页](https://github.com/Muss520/xiaobai-media-forge/releases/latest)，下载 `Xiaobai-Media-Forge-Windows-x64.zip`，解压后双击 `MediaForge/小白媒体工坊.exe`。包内部分说明沿用中文压缩包名，与下载页提供的是同一软件。
+## 转换前后，放在一起看
 
-请保留完整 MediaForge 文件夹，不能只复制 EXE。免安装版内置所需引擎，日常使用不需要安装 Python 或 FFmpeg，也不需要联网。
+按 **Ctrl + P** 并排查看原件和成品，滚轮同步缩放，检查透明边缘和细节。下图中的小白头像从 762.5 KB 的 PNG 转为 34.3 KB 的 WebP，分辨率保持 1254 × 1254。实际体积随素材和参数变化。
 
-下载页附带 `.sha256` 文件，可用 PowerShell 检查 ZIP 的 SHA256：
+![小白头像 PNG 原件与 WebP 成品的对照预览](docs/screenshots/04.png)
 
-```powershell
-Get-FileHash -LiteralPath '.\Xiaobai-Media-Forge-Windows-x64.zip' -Algorithm SHA256
-```
+## 4.0 常用功能
 
-关闭主窗口后，任务继续在后台运行。右键小白或托盘，选择“彻底退出”结束软件。
+| 想做什么 | 怎么操作 |
+| --- | --- |
+| 管理多批任务 | **Ctrl + J** 打开任务中心，追加批次、调整顺序、暂停、跳过或重试失败项。 |
+| 复用一套参数 | 在专业模式设置尺寸、质量和体积上限，按 **Ctrl + Shift + P** 保存常用方案。 |
+| 导出 Live Photo | 保留配对，或拆成照片和视频。可保留原始 MOV，也可转码并限制整组体积。 |
+| 查看和修改媒体信息 | 在信息模式检查标签，批量修改拍摄时间、作者或关键词，导出新副本。 |
+| 查看视频细节 | 按时间选取视频帧，和转换后的画面对照。 |
 
-在新电脑遇到启动或驱动问题时，先彻底退出原实例，再双击 `MediaForge/兼容启动.cmd`。兼容启动临时使用 CPU 编码及默认参数，不覆盖正常配置。进入“设置 → 保存与使用 → 运行兼容性自检”可检查本机引擎；程序目录不可写时会使用当前用户的本地应用数据目录。
+## 把文件拖给桌面小白
 
-## 功能
+拖放后先核对文件和格式，确认再开始。关闭主窗口后任务继续运行，双击小白可回到主窗口。右键小白或托盘，选择「彻底退出」即可结束程序。
 
-- 递归添加文件夹、去重、筛选、反选、撤销移除，以及仅处理选中项。
-- 任务中心记录批次参数，支持追加、调序、暂停继续、跳过、失败重试和历史清单。
-- 图片和视频转换、尺寸与质量控制、Live Photo 配对，以及整组体积预算与自动缩小。
-- 原件与结果对照预览；视频预览按时间读取帧。常用参数可保存为方案。
-- 媒体信息查看、单项和批量编辑；处理结果使用新文件，保留原件。
-- 桌面小白提供四种装扮、分组声音、文件投喂、逗猫棒、抛接小球和记忆翻牌。
+| 快捷投喂 | 四种装扮 | 记忆翻牌 |
+| :---: | :---: | :---: |
+| ![快捷投喂设置](docs/screenshots/08.png) | ![桌面小白装扮](docs/screenshots/06.png) | ![游乐场记忆翻牌](docs/screenshots/07.png) |
 
-快捷键：Ctrl+P 预览，Ctrl+J 打开任务中心，Ctrl+Shift+P 保存常用方案，F1 打开完整帮助。
+<details>
+<summary><b>无法启动或想校验下载包？</b></summary>
 
-完整操作说明见 [使用说明](docs/使用说明.txt)。
+先从托盘彻底退出，再运行 MediaForge 文件夹中的「兼容启动.cmd」。兼容启动临时使用 CPU 编码和默认参数，保留原有偏好。打开「设置 → 保存与使用 → 运行兼容性自检」可检查本机引擎。
+
+下载 [SHA256 校验文件](https://github.com/Muss520/xiaobai-media-forge/releases/latest/download/Xiaobai-Media-Forge-Windows-x64.sha256)，在下载目录打开 PowerShell，比较以下命令输出与校验文件的哈希值。
+
+    Get-FileHash -LiteralPath '.\Xiaobai-Media-Forge-Windows-x64.zip' -Algorithm SHA256
+
+</details>
 
 ## 开发与构建
 
