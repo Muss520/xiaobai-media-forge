@@ -14,6 +14,10 @@ from .probe import NO_WINDOW, probe, run_tool
 CPU_ENCODERS = {'h264': 'libx264', 'hevc': 'libx265', 'vp9': 'libvpx-vp9', 'vp8': 'libvpx',
                 'av1': 'libaom-av1', 'mpeg4': 'mpeg4', 'mpeg2': 'mpeg2video',
                 'mpeg1': 'mpeg1video', 'wmv2': 'wmv2', 'flv1': 'flv'}
+
+
+class EncodingError(ValueError):
+    """FFmpeg started but returned a nonzero exit status."""
 COPY_VIDEO = {'mp4': {'h264', 'hevc', 'mpeg4', 'av1'},
               'mov': {'h264', 'hevc', 'mpeg4', 'prores', 'mjpeg'},
               'webm': {'vp8', 'vp9', 'av1'}}
@@ -205,11 +209,11 @@ def _process_once(info: MediaInfo, options: VideoOptions, destination: Path,
         for reader in readers:
             reader.join(timeout=2)
         if process.returncode:
-            suffix = '。可选择 CPU 后重试' if options.encoder != 'cpu' else ''
-            raise ValueError(('视频转换失败：' + '\n'.join(errors)[-2500:]) + suffix)
+            detail = '\n'.join(errors)[-2500:] or f'FFmpeg 退出码 {process.returncode}'
+            raise EncodingError('视频转换失败：' + detail)
         if cancel.is_set():
             raise Cancelled('已取消')
-        result = probe(temp)
+        result = probe(temp, cancel)
         if not result.width or not result.height or temp.stat().st_size == 0:
             raise ValueError('视频输出验证失败')
         if cancel.is_set():
@@ -225,14 +229,28 @@ def _process_once(info: MediaInfo, options: VideoOptions, destination: Path,
         temp.unlink(missing_ok=True)
 
 
-def target_bitrate(info, options):
-    if info.duration <= 0 or options.target_bytes <= 0:
+def required_media_bytes(info, options):
+    if info.duration <= 0:
         raise ValueError('目标体积模式需要正数体积和有效视频时长')
     if options.remux:
         raise ValueError('直接封装转换不能控制目标体积')
     if info.audio_codec and options.audio_codec in {'copy', 'pcm_s16le'}:
         raise ValueError('目标体积模式请选择有损音频编码或移除音频，以便计算音频预算')
     audio = options.audio_bitrate * 1000 * info.duration / 8 if info.audio_codec and options.audio_codec != 'none' else 0
+    return audio, 8 * 1000 * info.duration / 8
+
+
+def minimum_video_bytes(info, options):
+    """Invert the same 4% or 4 KiB muxing budget used in target_bitrate."""
+    import math
+    media = sum(required_media_bytes(info, options))
+    return math.ceil(max(media + 4096, media / .96)) + 1
+
+
+def target_bitrate(info, options):
+    if options.target_bytes <= 0:
+        raise ValueError('目标体积模式需要填写大于零的体积上限')
+    audio, _ = required_media_bytes(info, options)
     overhead = max(4096, options.target_bytes * .04)
     bitrate = int((options.target_bytes - audio - overhead) * 8 / info.duration / 1000)
     if bitrate < 8:
@@ -241,6 +259,23 @@ def target_bitrate(info, options):
 
 
 def process_video(info: MediaInfo, options: VideoOptions, destination: Path,
+                  cancel: threading.Event, progress) -> Path:
+    try:
+        return _encode_video(info, options, destination, cancel, progress)
+    except EncodingError as hardware_error:
+        if options.encoder == 'cpu' or options.remux:
+            raise
+        if cancel.is_set():
+            raise Cancelled('已取消') from hardware_error
+        logging.warning('硬件编码 %s 失败，使用 CPU 重试：%s', options.encoder, hardware_error)
+        progress(0)
+        try:
+            return _encode_video(info, replace(options, encoder='cpu'), destination, cancel, progress)
+        except EncodingError as cpu_error:
+            raise EncodingError(f'硬件编码与 CPU 重试均失败。\nCPU：{cpu_error}\n硬件：{hardware_error}') from cpu_error
+
+
+def _encode_video(info: MediaInfo, options: VideoOptions, destination: Path,
                   cancel: threading.Event, progress) -> Path:
     if options.mode != 'size':
         return _process_once(info, options, destination, cancel, progress)
@@ -296,9 +331,11 @@ def detect_hardware(cancel: threading.Event | None = None) -> set[str]:
             try:
                 result = run_tool([tool_path('ffmpeg'), '-v', 'error', '-nostdin', '-f', 'lavfi', '-i',
                                    'color=c=black:s=128x128:r=25:d=0.12', '-frames:v', '2',
-                                   '-c:v', encoder, '-pix_fmt', 'yuv420p', '-f', 'null', '-'], timeout=8)
+                                   '-c:v', encoder, '-pix_fmt', 'yuv420p', '-f', 'null', '-'], timeout=8, cancel=cancel)
                 if result.returncode == 0:
                     available.add(encoder)
+            except Cancelled:
+                return available
             except (OSError, subprocess.TimeoutExpired):
                 logging.info('硬件探测不可用：%s', encoder)
     return available

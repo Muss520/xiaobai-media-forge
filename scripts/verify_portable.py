@@ -30,7 +30,7 @@ original_settings = settings.read_bytes() if settings.exists() else None
 report.unlink(missing_ok=True)
 process = subprocess.Popen(command + ['--verify-startup', '--verify-media'], cwd=RUN / 'temp', env=env, startupinfo=startup)
 try:
-    process.wait(timeout=90)
+    process.wait(timeout=150)
     if process.returncode:
         raise RuntimeError(f'Nonzero application exit {process.returncode}')
     result = json.loads(report.read_text(encoding='utf-8'))
@@ -45,6 +45,6 @@ finally:
     if process.poll() is None:
         process.kill()
         process.wait()
-    if original_settings is not None:
-        settings.write_bytes(original_settings)
+    if original_settings is not None and settings.read_bytes() != original_settings:
+        raise RuntimeError('验收过程不应修改正常配置')
 print(json.dumps(result, ensure_ascii=True))

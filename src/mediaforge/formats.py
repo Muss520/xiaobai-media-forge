@@ -24,6 +24,21 @@ CODEC_LABELS = {'h264': 'H.264 · 通用', 'hevc': 'H.265 / HEVC', 'av1': 'AV1 �
     'mpeg1': 'MPEG-1', 'wmv2': 'WMV2', 'flv1': 'FLV1'}
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
 def register_images():
-    import pillow_heif
-    pillow_heif.register_heif_opener()
+    try:
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+        return True
+    except (ImportError, OSError, RuntimeError, AttributeError):
+        import logging
+        logging.warning('HEIF 组件不可用，保留其余格式', exc_info=True)
+        return False
+
+
+def require_heif():
+    if not register_images():
+        raise ValueError('HEIC/HEIF 组件无法加载，请完整解压软件并在设置中运行兼容性自检。')

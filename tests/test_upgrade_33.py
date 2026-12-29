@@ -147,9 +147,16 @@ def test_information_retry_keeps_origin(qt_app,tmp_path,monkeypatch):
     collected=[]; monkeypatch.setattr(controller,'enqueue',collected.append)
     controller.show_result(request,0,1,0)
     button=next(b for b in controller.feedback.findChildren(QPushButton) if b.text()=='按本次需求重试')
-    button.click()
-    assert collected[0].origin=='information'
-    controller.request_exit()
+    from PySide6.QtTest import QTest
+    try:
+        button.click()
+        for _ in range(300):
+            if collected:break
+            QTest.qWait(12)
+        assert collected[0].origin=='information'
+        assert collected[0].items[0].parameters == MetadataOptions(clear=True)
+    finally:
+        controller.request_exit()
 
 
 def test_png_clear_preserves_gamma(tmp_path):

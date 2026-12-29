@@ -47,7 +47,10 @@ class UnitValue(QWidget):
         self.number.setMinimumWidth(80)
         self.number.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
         self.unit = combo(units)
-        self.unit.setFixedWidth(78)
+        # Qt layouts ignore the size hint of Ignored children. A fixed width
+        # alone can then place the entire unit selector outside the form.
+        self.unit.setSizePolicy(QSizePolicy.Fixed,QSizePolicy.Fixed)
+        self.adjust_unit()
         layout.addWidget(self.number, 1)
         layout.addWidget(self.unit)
         self.setValue(value)
@@ -55,10 +58,17 @@ class UnitValue(QWidget):
     def value(self):
         return round(self.number.value() * self.unit.currentData())
 
+    def adjust_unit(self):
+        # The style keeps 26 px for the arrow in addition to the text padding.
+        metrics = self.unit.fontMetrics()
+        text_width = max((metrics.horizontalAdvance(self.unit.itemText(i))
+                          for i in range(self.unit.count())), default=0)
+        self.unit.setFixedWidth(max(78,text_width+48))
+
     def changeEvent(self,event):
         super().changeEvent(event)
         if event.type() in (QEvent.FontChange,QEvent.StyleChange) and hasattr(self,'unit'):
-            self.unit.setFixedWidth(max(78,self.unit.fontMetrics().horizontalAdvance('Mbps')+38))
+            self.adjust_unit()
 
     def setValue(self, value):
         self.number.setValue(value / self.unit.currentData())
@@ -266,35 +276,64 @@ class OptionPanel(QWidget):
                 panel.custom_summary.hide()
                 panel.restore_preset.hide()
             custom = self.video_panel.is_custom if value.mode == 'video' else self.image_panel.is_custom
+            if value.mode == 'both' and not value.video_copy:
+                custom = custom or self.video_panel.is_custom
+            if value.mode == 'animation':
+                custom = custom or bool(value.animation_fps)
             if value.mode == 'video':
                 summary = '视频：' + self.video_panel.summary_text
+            elif value.mode == 'animation':
+                fps = f'{value.animation_fps:g} fps' if value.animation_fps else '跟随原片，最高 30 fps'
+                summary = f'动图：{fps} · {self.image_panel.summary_text}'
             else:
                 summary = '照片：' + self.image_panel.summary_text
-                if value.mode == 'preserve':
+                if value.mode == 'preserve' or value.mode == 'both' and value.video_copy:
                     summary += '\n动态视频：MOV 原样保留'
+                elif value.mode == 'both':
+                    summary += '\n视频：' + value.video.format.upper() + ' · ' + self.video_panel.summary_text
         else:
             actual, expected = asdict(value), asdict(self.preset_values())
             for key in ('target_bytes',):
                 actual.pop(key, None); expected.pop(key, None)
+            if isinstance(self, ImagePanel):
+                ignored = set()
+                if value.format not in ('jpg','webp','avif','heic') or value.format=='webp' and value.lossless:
+                    ignored.add('quality')
+                if value.format not in ('png','apng'):
+                    ignored.add('png_level')
+                if value.format!='webp':
+                    ignored.add('lossless')
+                if value.format not in ('jpg','bmp'):
+                    ignored.add('background')
+                for key in ignored:
+                    actual.pop(key, None)
+                    expected.pop(key, None)
             if getattr(self, 'embedded_live', False):
                 for key in ('animation', 'frame_index'):
                     actual.pop(key, None); expected.pop(key, None)
             if actual.get('mode') == 'size':
                 actual['mode'] = 'quality'
             custom = actual != expected
-            size = next((label for label,key in RESOLUTIONS if key==value.resolution_preset), '自定义') if value.resolution_preset not in {'custom','original'} else f'{value.width or "原宽"} × {value.height or "原高"}'
+            size = (next((label for label,key in RESOLUTIONS if key==value.resolution_preset),'原尺寸')
+                    if value.resolution_preset!='custom' else f'{value.width or "自动"} × {value.height or "自动"}')
             if isinstance(self, VideoPanel):
-                control = (f'码率 {value.bitrate} kbps' if value.mode == 'bitrate' else f'质量 {value.quality}')
-                summary = f'{value.codec.upper()} · {control} · {size} · {value.audio_codec.upper()} {value.audio_bitrate} kbps'
+                control = (f'码率 {value.bitrate} kbps' if value.mode == 'bitrate' else
+                           '按体积控制' if value.mode=='size' else f'质量 {value.quality}')
+                audio = {'none':'移除音频', 'copy':'原音轨', 'pcm_s16le':'PCM 音频'}.get(
+                    value.audio_codec, f'{value.audio_codec.upper()} {value.audio_bitrate} kbps')
+                summary = f'{value.codec.upper()} · {control} · {size} · {audio}'
                 if value.remux:
                     summary = '直接封装 · 视频和音频原样复制'
                 else:
-                    summary += f' · {value.encoder.upper()} · {value.speed} · {value.fps or "原"} fps'
+                    timing = f'{value.fps:g} fps' if value.fps else '原帧率'
+                    summary += f' · {value.encoder.upper()} · {value.speed} · {timing}'
             else:
-                summary = f'质量 {value.quality} · {size} · ' + ('保留元数据' if value.metadata else '清除元数据')
-                if value.lossless:
-                    summary += ' · WebP 无损'
-                if value.animation != 'preserve':
+                summary = size + ' · ' + ('保留元数据' if value.metadata else '不复制元数据')
+                if value.format=='webp' and value.lossless:
+                    summary = 'WebP 无损 · ' + summary
+                elif value.format in ('jpg','webp','heic','avif'):
+                    summary = f'质量 {value.quality} · ' + summary
+                if value.animation != 'preserve' and not getattr(self,'embedded_live',False):
                     summary += f' · 选帧 {value.frame_index if value.animation == "frame" else 0}'
                 if value.auto_resize:
                     summary += ' · 允许自动缩小'
@@ -439,13 +478,16 @@ class VideoPanel(OptionPanel):
         for codec in VIDEO_FORMATS[self.format.currentData()]:
             self.codec.addItem(CODEC_LABELS[codec], codec)
         select(self.codec, previous)
+        from PySide6.QtCore import QSignalBlocker
         previous_audio = self.audio_codec.currentData()
+        audio_guard = QSignalBlocker(self.audio_codec)
         self.audio_codec.clear()
         for codec in AUDIO_FORMATS[self.format.currentData()]:
             self.audio_codec.addItem(codec.upper(), codec)
         self.audio_codec.addItem('保持原音频', 'copy')
         self.audio_codec.addItem('移除音频', 'none')
         select(self.audio_codec, previous_audio)
+        del audio_guard
         self.codec.blockSignals(False)
         self.quality.setMaximum(63 if self.codec.currentData() in {'vp9', 'vp8', 'av1'} else 51)
         self.refresh_encoders()
@@ -478,6 +520,8 @@ class VideoPanel(OptionPanel):
         self.quality.setEnabled(not copying and quality)
         self.bitrate.setEnabled(not copying and self.mode.currentData() == 'bitrate')
         self.target_bytes.setEnabled(not copying)
+        for field in (self.resolution,self.upscale,self.pixel_format,self.profile,self.keyframe_interval):
+            field.setEnabled(not copying)
         audio = self.audio_codec.currentData()
         self.audio_bitrate.setEnabled(not copying and audio not in {'none', 'copy', 'pcm_s16le'})
         self.sample_rate.setEnabled(not copying and audio not in {'copy', 'none'})
@@ -644,6 +688,7 @@ class LivePanel(OptionPanel):
         self.image_panel = ImagePanel()
         self.image_panel.embedded_live = True
         self.video_panel = VideoPanel()
+        self._single_remux = False
         self.video_copy = QCheckBox('保持原始视频 · MOV 字节不变')
         self.video_copy.setChecked(True)
         self.base.addRow(self.video_copy)
@@ -694,6 +739,14 @@ class LivePanel(OptionPanel):
         self.video_panel.format.hide()
         label=self.video_panel.base.labelForField(self.video_panel.format)
         if label:label.hide()
+        self.video_panel.remux.setVisible(not both)
+        if both and self.video_panel.remux.isChecked():
+            self._single_remux = True
+            self.video_panel.remux.setChecked(False)
+        elif self.mode.currentData()=='video' and self._single_remux:
+            self._single_remux = False
+            self.video_panel.remux.setChecked(True)
+        self.target_changed()
 
     def video_output_changed(self,*args):
         value=self.video_output.currentData()
@@ -703,13 +756,20 @@ class LivePanel(OptionPanel):
             select(self.video_panel.format,value)
         self.copy_changed()
 
+    def uses_video_settings(self):
+        return self.mode.currentData()=='video' or (self.mode.currentData()=='both' and not self.video_copy.isChecked())
+
     def target_changed(self, *args):
-        if not self._restoring and self.mode.currentData() == 'video':
-            self.video_panel.target_bytes.setValue(self.target_bytes.value())
+        if not self._restoring and self.uses_video_settings():
+            if self.target_bytes.value()!=self.video_panel.target_bytes.value():
+                self.video_panel.target_bytes.setValue(self.target_bytes.value())
 
     def video_target_changed(self, *args):
-        if not self._restoring and self.mode.currentData() == 'video':
+        if not self._restoring and self.uses_video_settings() and not self.video_panel._restoring:
             self.target_bytes.setValue(self.video_panel.target_bytes.value())
+        elif (not self._restoring and self.uses_video_settings() and
+              not self.video_panel.target_bytes.value() and self.video_panel.mode.currentData()!='size'):
+            self.target_bytes.setValue(0)
 
     def apply_preset(self):
         for panel in (self.image_panel, self.video_panel):
@@ -781,6 +841,7 @@ class LivePanel(OptionPanel):
 
     def restore(self, values):
         self._restoring = True
+        self._single_remux = False
         select(self.mode, values.get('mode', 'both'))
         select(self.format, values.get('format', 'png'))
         self.video_copy.setChecked(values.get('video_copy',True))

@@ -122,12 +122,21 @@ def test_live_summary_uses_effective_active_options(qt_app):
     panel.refresh_summary()
     assert '选帧 3' not in panel.custom_summary.text()
     assert '视频：' not in panel.custom_summary.text()
+    # PNG ignores a remembered lossy quality. JPEG reactivates it.
+    assert panel.format.currentData() == 'png'
+    assert 'PNG 压缩级别' in panel.custom_summary.text()
+    assert '质量 74' not in panel.custom_summary.text()
+    assert not panel.is_custom
+    select(panel.format,'jpg')
+    panel.refresh_summary()
+    assert 'PNG 压缩级别' not in panel.custom_summary.text()
     assert '质量 74' in panel.custom_summary.text()
+    assert panel.is_custom
     assert panel.image_panel.animation.parentWidget().isHidden()
 
 
 def test_native_rapid_switch_layout_and_drop_feedback(qt_app, tmp_path):
-    from PySide6.QtCore import Qt, QMimeData, QUrl, QPoint
+    from PySide6.QtCore import Qt, QMimeData, QUrl, QPoint, QPointF
     from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent
     from mediaforge.window import MainWindow
     window = MainWindow(settings_path=tmp_path / 'ui.json')
@@ -154,7 +163,7 @@ def test_native_rapid_switch_layout_and_drop_feedback(qt_app, tmp_path):
     assert window.start.geometry().right() <= window.centralWidget().width()
     mime = QMimeData()
     mime.setUrls([QUrl.fromLocalFile(str(tmp_path / 'test.png'))])
-    event = QDragEnterEvent(QPoint(200, 200), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+    event = QDragEnterEvent(QPointF(200, 200), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
     window.dragEnterEvent(event)
     assert window.drop_hints['live'].property('receiving')
     window.dragLeaveEvent(QDragLeaveEvent())

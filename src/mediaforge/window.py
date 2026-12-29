@@ -10,22 +10,31 @@ from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, Q
                                QAbstractItemView, QMenu, QFrame, QCheckBox, QStackedWidget,QLayout)
 from .models import Job, human_size, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
 from .options import VideoPanel, ImagePanel, LivePanel
-from .paths import setup_paths, check_output_directory,runtime_home,documents_home
+from .paths import setup_paths, check_output_directory,runtime_home,documents_home,output_home
 from .queue import BatchWorker, Inspector, HardwareDetector, PairMatcher
 from .theme import STYLE, setup_fonts, sketch_mark, SideTabs
 from .video import build_command
 from .motion import Motion, SmoothProgress
 from .workflow import ParameterStore
-from .simple import SimplePage
+from .wizard import SimplePage
+from .library import LibraryActions
+from .intake import Scan
+from .results import open_results, open_path, choose_report
 from .product import NAME,DISPLAY_VERSION
 
 
-class MainWindow(QMainWindow):
-    def __init__(self, settings_path=None):
+class MainWindow(LibraryActions, QMainWindow):
+    def __init__(self, settings_path=None, safe_mode=False):
         super().__init__()
         setup_fonts()
         self.home = setup_paths()
         self.settings_path = Path(settings_path) if settings_path else runtime_home() / 'data' / 'settings.json'
+        self.setup_library()
+        self.profiles={}
+        self._loading_profile=False
+        self.professional_search = {}
+        self._format_captions = {}
+        self.scope_actions = {}
         self.jobs = {'video': [], 'image': [], 'live': []}
         self.ui_mode = "simple"
         self.motion = Motion(self)
@@ -44,13 +53,14 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.detector = None
         self.busy = False
-        self.hardware_enabled = True
+        self.safe_mode = safe_mode
+        self.hardware_enabled = not safe_mode
         self.closing = False
         self.setWindowTitle(NAME+' '+DISPLAY_VERSION+' · 转换 / 媒体信息')
         available = self.screen().availableGeometry()
         self.resize(max(980, min(1480, available.width() - 40)),
                     max(640, min(940, available.height() - 40)))
-        self.setMinimumSize(980, 640)
+        self.setMinimumSize(680, 410)
         self.setAcceptDrops(True)
         self.setStyleSheet(STYLE)
         container = QWidget()
@@ -58,37 +68,47 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(container)
         layout.setContentsMargins(20, 14, 20, 14)
         layout.setSpacing(10)
-        header = QHBoxLayout()
-        mark = QLabel()
+        self.top_layout = layout
+        self.top_header = header = QHBoxLayout()
+        self._header_variant = None
+        self.mark = mark = QLabel()
         mark.setPixmap(sketch_mark())
-        mark.setFixedSize(76, 76)
+        mark.setFixedSize(56, 56)
         mark.setAlignment(Qt.AlignCenter)
         header.addWidget(mark)
         titles = QVBoxLayout()
-        brand = QLabel(NAME)
+        titles.setSpacing(1)
+        self.brand = brand = QLabel(NAME)
         brand.setObjectName('brand')
-        subtitle = QLabel('MEDIAFORGE  /  把每一份影像，轻轻收好。')
+        self.subtitle = subtitle = QLabel('图片、视频与 Live Photo   ·   本地处理')
         subtitle.setObjectName('tagline')
         titles.addWidget(brand)
         titles.addWidget(subtitle)
         header.addLayout(titles)
         header.addStretch()
-        badge = QLabel('本地离线处理')
-        badge.setObjectName('badge')
-        badge.setMinimumHeight(32)
-        badge.setAlignment(Qt.AlignCenter)
-        header.addWidget(badge,0,Qt.AlignVCenter)
+        self.tasks_button = QPushButton('任务中心')
+        self.tasks_button.setToolTip('追加文件、管理等待批次、查看本次记录（Ctrl+J）')
+        self.tasks_button.clicked.connect(lambda: self.controller.show_tasks())
+        header.addWidget(self.tasks_button)
+        self.tasks_button.hide()
         self.help_button = QPushButton('使用说明')
         self.help_button.clicked.connect(self.show_help)
         header.addWidget(self.help_button)
         self.settings_button=QPushButton('设置')
         self.settings_button.clicked.connect(lambda:self.controller.show_settings() if getattr(self,'controller',None) else None)
         header.addWidget(self.settings_button)
+        for header_button in (self.tasks_button, self.help_button, self.settings_button):
+            header_button.setObjectName('headerAction')
         layout.addLayout(header)
-        mode_row = QHBoxLayout()
-        self.simple_button = QPushButton('小白模式')
-        self.advanced_button = QPushButton('专业模式')
-        self.information_button = QPushButton('信息模式')
+        self.mode_bar = QWidget()
+        self.mode_bar.setObjectName('modeBar')
+        mode_row = QHBoxLayout(self.mode_bar)
+        mode_row.setContentsMargins(0,0,0,0)
+        mode_row.setSpacing(6)
+        from .navigation import ModeButton
+        self.simple_button = ModeButton('小白模式','wand',self.motion)
+        self.advanced_button = ModeButton('专业模式','tune',self.motion)
+        self.information_button = ModeButton('信息模式','info',self.motion)
         for button, mode in ((self.simple_button, 'simple'), (self.advanced_button, 'advanced'),(self.information_button,'information')):
             button.setCheckable(True)
             button.setObjectName('modeButton')
@@ -99,11 +119,14 @@ class MainWindow(QMainWindow):
         self.mode_hint.setText('选格式、选预设，即可开始。体积上限可留空。')
         self.mode_hint.setObjectName('muted')
         mode_row.addWidget(self.mode_hint, 1)
+        mode_row.addStretch(1)
         self.reduce_motion = QCheckBox('减少动画')
         self.reduce_motion.toggled.connect(self.set_reduced_motion)
         mode_row.addWidget(self.reduce_motion)
-        layout.addLayout(mode_row)
+        layout.addWidget(self.mode_bar)
         self.view_stack = QStackedWidget()
+        from PySide6.QtWidgets import QSizePolicy
+        self.view_stack.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Ignored)
         layout.addWidget(self.view_stack, 1)
         self.advanced_page = QWidget()
         layout = QVBoxLayout(self.advanced_page)
@@ -115,15 +138,19 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.make_page('video'), '视频处理')
         self.tabs.addTab(self.make_page('image'), '图片处理')
         self.tabs.addTab(self.make_page('live'), 'Live Photo')
+        self.tabs.setTabToolTip(2, 'Live Photo · 实况照片')
         self.tabs.currentChanged.connect(self.mode_changed)
         layout.addWidget(self.tabs, 1)
         destination = QHBoxLayout()
         self.sibling_output = QCheckBox('原目录归组')
         self.sibling_output.setToolTip('在原文件旁新建结果文件夹；关闭时使用指定目录。')
         destination.addWidget(self.sibling_output)
-        destination.addWidget(QLabel('输出目录'))
-        self.output = QLineEdit(str(self.home / 'output'))
+        self.destination_label = QLabel('输出目录')
+        destination.addWidget(self.destination_label)
+        self.output = QLineEdit(str(output_home(self.home)))
         self.output.setMinimumHeight(30)
+        self.output.setAccessibleName('输出目录')
+        self.output.setToolTip(self.output.text())
         destination.addWidget(self.output, 1)
         self.browse = QPushButton('选择目录')
         self.browse.clicked.connect(self.choose_output)
@@ -140,9 +167,10 @@ class MainWindow(QMainWindow):
         self.output.textChanged.connect(self.output.setToolTip)
         footer = QHBoxLayout()
         status_column = QVBoxLayout()
-        self.status = QLabel('添加文件，设置参数，然后开始处理。原文件始终保留。')
-        self.status.setWordWrap(True)
-        self.hardware_status = QLabel('硬件编码器：准备检测 · CPU 始终可用')
+        self.status = ElidedLabel()
+        self.status.setText('添加素材并选择输出格式，原文件始终保留。')
+        self.hardware_status = ElidedLabel()
+        self.hardware_status.setText('硬件编码器：准备检测 · CPU 始终可用')
         self.hardware_status.setObjectName('muted')
         status_column.addWidget(self.status)
         self.feedback = QLabel()
@@ -154,21 +182,45 @@ class MainWindow(QMainWindow):
         self.feedback_timer.timeout.connect(self.hide_feedback)
         status_column.addWidget(self.hardware_status)
         footer.addLayout(status_column, 1)
+        self.compact_preview = QPushButton('预览')
+        self.compact_preview.setToolTip('预览所选素材（空格）')
+        self.compact_preview.clicked.connect(lambda:self.preview_current())
+        self.compact_details = QPushButton('详情')
+        self.compact_details.setToolTip('打开完整任务详情（Alt+Enter）')
+        self.compact_details.clicked.connect(self.open_task_details)
+        for button in (self.compact_preview,self.compact_details):
+            button.setObjectName('compactAction')
+            button.hide()
+            footer.addWidget(button)
+        self.pause = QPushButton('暂停队列')
+        self.pause.clicked.connect(self.toggle_pause)
+        self.pause.setToolTip('等待当前文件完成后暂停，取消时无需先继续')
+        footer.addWidget(self.pause)
         self.cancel_current = QPushButton('取消当前')
         self.cancel_current.setObjectName('danger')
-        self.cancel_current.clicked.connect(lambda: self.worker.cancel(False) if self.busy else None)
+        self.cancel_current.clicked.connect(self.skip_current)
         self.cancel_all = QPushButton('取消全部')
         self.cancel_all.setObjectName('danger')
-        self.cancel_all.clicked.connect(lambda: self.controller.cancel_all() if getattr(self, 'controller', None) else self.worker.cancel(True) if self.busy else None)
+        self.cancel_all.clicked.connect(self.cancel_work)
         self.start = QPushButton('开始处理')
         self.start.setObjectName('primary')
         self.start.clicked.connect(lambda: self.start_batch())
         footer.addWidget(self.cancel_current)
         footer.addWidget(self.cancel_all)
+        for button in self.scope_actions.values():
+            footer.addWidget(button)
         footer.addWidget(self.start)
         layout.addLayout(footer)
-        self.load_settings()
+        if safe_mode:
+            self.setWindowTitle(self.windowTitle() + '  ·  兼容启动（临时偏好）')
+            self.reduce_motion.setChecked(True)
+            self.hardware_status.setText('兼容启动 · CPU 编码 · 暂停声音和自动检测')
+            self.desktop_preferences = {'visible': False, 'sounds': False}
+        else:
+            self.load_settings()
+        self.sibling_output.toggled.connect(self.refresh_controls)
         self.parameter_store = ParameterStore(self.panels, self)
+        self.parameter_store.changed.connect(self.update_formats)
         self.simple_page = SimplePage(self, self.parameter_store)
         self.view_stack.addWidget(self.simple_page)
         self.view_stack.addWidget(self.advanced_page)
@@ -181,11 +233,25 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0,self.apply_splitters)
         self.refresh_controls()
         from PySide6.QtGui import QShortcut,QKeySequence
+        self.bind_library_keys()
+        self.profile_key=QShortcut(QKeySequence('Ctrl+Shift+P'),self)
+        self.profile_key.activated.connect(self.show_profiles)
+        self.queue_shortcut=QShortcut(QKeySequence('Ctrl+J'), self)
+        self.queue_shortcut.activated.connect(self.tasks_button.click)
         self.add_shortcut=QShortcut(QKeySequence('Ctrl+O'),self)
         self.add_shortcut.activated.connect(self.add_current_files)
         self.help_shortcut=QShortcut(QKeySequence('F1'),self)
         self.help_shortcut.activated.connect(self.show_help)
         self.help_button.setToolTip('打开完整使用说明（F1）')
+        self.settings_button.setToolTip('界面、桌面小白、声音与保存偏好（Ctrl+,）')
+        self.mode_keys=[]
+        for i,button in enumerate((self.simple_button,self.advanced_button,self.information_button),1):
+            shortcut=QShortcut(QKeySequence('Ctrl+'+str(i)),self)
+            shortcut.activated.connect(button.click)
+            self.mode_keys.append(shortcut)
+            button.setToolTip(button.text()+f'（Ctrl+{i}）')
+        self.settings_key=QShortcut(QKeySequence('Ctrl+,'),self)
+        self.settings_key.activated.connect(self.settings_button.click)
         QTimer.singleShot(700, self.start_hardware_detection)
 
     @property
@@ -199,18 +265,26 @@ class MainWindow(QMainWindow):
         splitter = QSplitter(Qt.Horizontal)
         left = QWidget()
         left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 18, 0)
+        left_layout.setContentsMargins(0, 0, 10, 0)
         left_layout.setSpacing(8)
         left_layout.setSizeConstraint(QLayout.SetMinAndMaxSize)
-        descriptions = {'video': 'MP4 / MOV / MKV / AVI / TS / MPEG / WebM / WMV / FLV',
-                        'image': 'JPEG / PNG / HEIC / AVIF / WebP / GIF / APNG / TIFF',
-                        'live': '导入 .livp，或添加 HEIC / JPEG ＋ MOV 配对文件'}
-        hint = QLabel('＋  拖入文件，让影像轻一点\n' + descriptions[kind])
+        intake = QHBoxLayout()
+        hint = QLabel('拖入文件或文件夹')
         hint.setAlignment(Qt.AlignCenter)
         hint.setObjectName('dropHint')
+        hint.setMinimumWidth(0)
+        from PySide6.QtWidgets import QSizePolicy
+        hint.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
         self.drop_hints[kind] = hint
-        left_layout.addWidget(hint)
-        toolbar = QHBoxLayout()
+        intake.addWidget(hint,1)
+        folder = QPushButton('添加文件夹')
+        folder.setObjectName('folder_'+kind)
+        folder.setToolTip('递归添加文件夹（Ctrl+Shift+O）')
+        folder.clicked.connect(self.choose_folder)
+        intake.addWidget(folder)
+        self.scope_actions[kind] = QPushButton('处理选中')
+        self.scope_actions[kind].clicked.connect(lambda:self.start_batch(selected_only=True))
+        left_layout.addLayout(intake)
         add = QPushButton('＋ 添加文件')
         add.setObjectName('add_' + kind)
         add.clicked.connect(self.choose_files)
@@ -225,13 +299,27 @@ class MainWindow(QMainWindow):
         retry.clicked.connect(lambda: self.start_batch(retry_only=True))
         from .responsive import ActionToolbar
         left_layout.addWidget(ActionToolbar([add,remove,clear,retry]))
+        search = QLineEdit()
+        search.setPlaceholderText('搜索文件或状态')
+        search.setClearButtonEnabled(True)
+        search.setToolTip('按文件名、路径或状态筛选（Ctrl+F）')
+        search.textChanged.connect(lambda value,k=kind:self.filter_professional(k))
+        self.professional_search[kind] = search
+        intake.insertWidget(0,search,1)
+        search.hide()
         if kind == 'live':
             pair_button = QPushButton('手动配对照片与 MOV')
             pair_button.setObjectName('pair_live')
             pair_button.clicked.connect(self.choose_pair)
-            pair_row=QHBoxLayout(); pair_row.addWidget(pair_button); pair_row.addStretch()
+            self.live_intake = intake
+            self.pair_button = pair_button
+            pair_button.setToolTip('手动配对照片与 MOV')
+            self.pair_row = pair_row = QHBoxLayout()
+            pair_row.addWidget(pair_button)
+            pair_row.addStretch()
             left_layout.addLayout(pair_row)
         table = QTableWidget(0, 7)
+        table.setObjectName('batchTable')
         table.setHorizontalHeaderLabels(['文件名称', '原始大小', '分辨率', '输出格式', '进度 / 状态', '状态', '压缩结果'])
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -251,9 +339,12 @@ class MainWindow(QMainWindow):
             table.setColumnWidth(col,{1:85,2:110,3:80,4:100,5:80,6:140}[col])
         table.setWordWrap(False)
         table.setTextElideMode(Qt.ElideMiddle)
-        table.setMinimumWidth(360)
-        table.setMinimumHeight(120)
+        table.setMinimumWidth(294)
+        table.setMinimumHeight(130)
+        from .batch_widgets import ProgressDelegate
+        table.setItemDelegateForColumn(4, ProgressDelegate(table))
         table.itemSelectionChanged.connect(lambda kind=kind: self.selection_changed(kind))
+        table.itemSelectionChanged.connect(lambda kind=kind: self.update_actions(kind))
         table.cellDoubleClicked.connect(lambda row, col, kind=kind: self.show_job(kind, row))
         table.setContextMenuPolicy(Qt.CustomContextMenu)
         table.customContextMenuRequested.connect(lambda pos, kind=kind: self.context_menu(kind, pos))
@@ -262,6 +353,7 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(table, 1)
         from .task_details import TaskDetails
         detail = TaskDetails()
+        detail.preview.clicked.connect(lambda:self.preview_current())
         detail.hide()
         self.details[kind] = detail
         left_layout.addWidget(detail)
@@ -273,13 +365,20 @@ class MainWindow(QMainWindow):
         task_scroll=QScrollArea();task_scroll.setWidgetResizable(True);task_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         task_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded);task_scroll.setWidget(left);task_scroll.setMinimumWidth(360)
         self.task_scrollers[kind]=task_scroll;splitter.addWidget(task_scroll)
+        task_scroll.viewport().installEventFilter(self)
         panel = VideoPanel() if kind == 'video' else ImagePanel() if kind == 'image' else LivePanel()
-        panel.format.currentIndexChanged.connect(lambda: self.update_formats(kind))
         self.panels[kind] = panel
-        for widget in panel.findChildren(QWidget):
-            for signal in ('valueChanged', 'currentIndexChanged', 'toggled'):
-                if hasattr(widget, signal):
-                    getattr(widget, signal).connect(lambda *args, kind=kind: self.selection_changed(kind))
+        panel.layout.removeWidget(panel.heading)
+        line = QHBoxLayout()
+        line.addWidget(panel.heading,1)
+        profiles=QPushButton('常用方案')
+        profiles.setObjectName('compactAction')
+        profiles.setToolTip('保存和应用本类素材的输出设置（Ctrl+Shift+P）')
+        profiles.clicked.connect(lambda:self.show_profiles())
+        line.addWidget(profiles)
+        panel.layout.insertLayout(0,line)
+        # ParameterStore coalesces dependent combo changes after they have
+        # settled. Do not take a snapshot while codecs are being rebuilt.
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -297,95 +396,177 @@ class MainWindow(QMainWindow):
         layout.addWidget(splitter)
         return page
 
-    def choose_files(self):
-        filter = '媒体文件 (' + ' '.join('*' + x for x in sorted(VIDEO_EXTENSIONS | IMAGE_EXTENSIONS | {'.livp'})) + ')'
-        files, _ = QFileDialog.getOpenFileNames(self, '添加媒体文件', str(self.home), filter + ';;所有文件 (*)')
-        self.add_files([Path(file) for file in files])
+    def show_profiles(self):
+        if self.ui_mode=='information' or not self.can_import() or self.inspectors:
+            return
+        from .profiles import ProfileDialog
+        if self.ui_mode=='advanced':
+            kinds=(self.kind,)
+        elif self.simple_page.step==1:
+            kinds=self.simple_page.form.kinds
+        else:
+            kinds=[k for k,group in self.jobs.items() if group] or tuple(self.jobs)
+        ProfileDialog(self,kinds).open()
 
     def add_current_files(self):
         if self.ui_mode=='information':self.information_page.choose_files()
         elif not self.busy and not self.closing and not getattr(self,'preparing',False):self.choose_files()
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.adapt_header()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        handle = self.windowHandle()
+        if handle and not getattr(self, '_screen_bound', False):
+            self._screen_bound = True
+            handle.screenChanged.connect(self.fit_screen)
+        QTimer.singleShot(0, self.fit_screen)
+
+    def fit_screen(self, *_):
+        if not self.isVisible() or self.isMaximized() or self.isFullScreen() or self.isMinimized():
+            return
+        area = self.screen().availableGeometry()
+        frame = self.frameGeometry()
+        if area.contains(frame):
+            return
+        self.resize(min(self.width(),area.width()-max(8,frame.width()-self.width())),
+                    min(self.height(),area.height()-max(32,frame.height()-self.height())))
+        frame = self.frameGeometry()
+        self.move(max(area.x(), min(frame.x(),area.right()+1-frame.width())),
+                  max(area.y(), min(frame.y(),area.bottom()+1-frame.height())))
+
+    def adapt_header(self):
+        if not hasattr(self, 'hardware_status'):
+            return
+        width, height = self.width(), self.height()
+        line = self.fontMetrics().height()
+        short = height < 574 or height < 622 and line > 31
+        dense = short or width < 790 or line > 27 and width < 1000
+        symbols = not short or width >= (824 if line>31 else 738)
+        tools = width >= (1020 if line>31 else 850) or not short and width >= 760
+        inline_pair = height < 735 or line > 28
+        margin = 10 if short or width < 850 else 20
+        variant = short, dense, symbols, tools, inline_pair, margin
+        if self._header_variant != variant:
+            self._header_variant = variant
+            # Move the same controls between rows. Connections and tab focus survive reflow.
+            self.top_layout.removeWidget(self.mode_bar)
+            self.top_header.removeWidget(self.mode_bar)
+            if short:
+                self.top_header.insertWidget(2,self.mode_bar)
+            else:
+                self.top_layout.insertWidget(1,self.mode_bar)
+            vertical = 6 if short else 14
+            self.top_layout.setContentsMargins(margin, vertical, margin, vertical)
+            self.top_layout.setSpacing(5 if short else 10)
+            self.top_header.setSpacing(5 if short else 10)
+            self.brand.setVisible(not short)
+            self.subtitle.setVisible(not short)
+            self.tasks_button.setText('队列' if dense else '任务中心')
+            self.help_button.setText('帮助' if dense else '使用说明')
+            self.reduce_motion.setVisible(not short)
+            self.live_intake.removeWidget(self.pair_button)
+            self.pair_row.removeWidget(self.pair_button)
+            if inline_pair:
+                self.live_intake.addWidget(self.pair_button)
+            else:
+                self.pair_row.insertWidget(0,self.pair_button)
+            self.pair_button.setText('配对' if inline_pair else '手动配对照片与 MOV')
+            for kind in self.tables:
+                button = self.findChild(QPushButton,'folder_'+kind)
+                button.setText('文件夹' if short or kind=='live' and inline_pair else '添加文件夹')
+            for button in (self.simple_button,self.advanced_button,self.information_button):
+                button.set_appearance(short,symbols)
+            from .icons import icon
+            for button, symbol in ((self.tasks_button,'queue'),(self.help_button,'book'),(self.settings_button,'gear')):
+                button.setIcon(icon(symbol) if tools else QIcon())
+                button.setCursor(Qt.PointingHandCursor)
+        self.mark.setVisible(not short or width >= (930 if line>31 else 786))
+        self.hardware_status.setVisible(not short and not (height < 700 and line > 26))
+        self.destination_label.setVisible(width >= 970 and not short)
+        self.mode_hint.setVisible(not dense and width >= 40*self.fontMetrics().horizontalAdvance('宽')+160)
+        bar = self.tabs.tabBar()
+        minimum_nav = max(86, min(96, bar.fontMetrics().horizontalAdvance('Photo') + 16))
+        nav = min(self.ui_preferences.get('navigation_width',150), max(minimum_nav,width-772))
+        nav_h = 54 if short else 60 if self.ui_preferences.get('density')=='compact' else 78
+        if (nav, nav_h) != (getattr(bar,'preferred_width',0),getattr(bar,'preferred_height',0)):
+            bar.set_dimensions(nav,nav_h)
+
+    def open_task_details(self):
+        if self.ui_mode=='advanced' and self.tables[self.kind].selectionModel().hasSelection():
+            self.details[self.kind].open_details()
+
+    def fit_task_details(self, kind):
+        if kind not in self.task_scrollers or not hasattr(self,'compact_details'):
+            return
+        table = self.tables[kind]
+        chosen = table.selectionModel().hasSelection()
+        detail = self.details[kind]
+        scroll = self.task_scrollers[kind]
+        column = scroll.widget().layout()
+        # Use the natural height of every non-table row even when the detail
+        # card was collapsed. Toggling it must not change the threshold.
+        other_rows = []
+        for i in range(column.count()):
+            entry = column.itemAt(i)
+            if entry.widget() not in (table,detail) and not entry.isEmpty():
+                other_rows.append(entry.minimumSize().height())
+        used = sum(other_rows) + column.spacing()*len(other_rows)
+        header = table.horizontalHeader()
+        nominal = table.verticalHeader().defaultSectionSize()
+        available = scroll.viewport().height() - used
+        one_row = nominal + header.sizeHint().height() + 6
+        # At the largest type sizes a tiny screen can lose the entire first
+        # line of data to the column labels. Detailed mode keeps its headings.
+        hide_header = (not self.ui_preferences.get('detailed_columns',False)
+                       and available < one_row and self.isVisible())
+        header.setVisible(not hide_header)
+        table.setMinimumHeight(nominal + 8 if hide_header else max(min(130,available),one_row))
+        minimum = used + column.spacing() + max(130,one_row) + detail.minimumSizeHint().height() + 8
+        compact = scroll.viewport().height() < minimum
+        detail.setVisible(chosen and not compact)
+        if self.kind == kind:
+            self.compact_preview.setVisible(chosen and compact)
+            self.compact_details.setVisible(chosen and compact)
+
+    def fit_columns(self, table):
+        from PySide6.QtCore import QSize
+        width = table.viewport().width()
+        if width < 100:
+            return
+        detail = self.ui_preferences.get('detailed_columns',False)
+        font = table.fontMetrics()
+        status = max(122, font.horizontalAdvance('处理中 · 100%') + 26)
+        size = max(88, font.horizontalAdvance('999.9 MB') + 18)
+        # The name and status are always visible. A compact caption keeps
+        # useful space for the actual filename on narrow, high-DPI displays.
+        short = not detail and width < status + 200
+        if short:
+            status = max(104, font.horizontalAdvance('100%')+42)
+        table.horizontalHeaderItem(4).setText('进度' if short else '进度 / 状态')
+        tight = width < status + size + font.horizontalAdvance('文件名最长') + 75
+        table.setColumnHidden(1, not detail and tight)
+        heading = '原始大小' if detail or size >= font.horizontalAdvance('原始大小') + 20 else '大小'
+        table.horizontalHeaderItem(1).setText(heading)
+        table.setColumnWidth(1, size)
+        table.setColumnWidth(4, status)
+        table.setIconSize(QSize(40,32) if tight and not detail else QSize(54,42))
+        if detail:
+            other = sum(table.columnWidth(col) for col in range(1,7) if not table.isColumnHidden(col))
+            table.setColumnWidth(0, max(200,width-other-2))
+
     def eventFilter(self,obj,event):
         from PySide6.QtCore import QEvent
         if event.type()==QEvent.Resize:
+            for kind, scroll in self.task_scrollers.items():
+                if obj is scroll.viewport():
+                    self.fit_task_details(kind)
             for table in self.tables.values():
                 if obj is table.viewport():
-                    other=sum(table.columnWidth(col) for col in range(1,7) if not table.isColumnHidden(col))
-                    table.setColumnWidth(0,max(160,table.viewport().width()-other-2))
+                    self.fit_columns(table)
         return super().eventFilter(obj,event)
-
-    def add_files(self, files, paired=False):
-        if self.busy or self.closing:
-            return
-        if getattr(self,'controller',None):self.controller.stop_play()
-        new = []
-        skipped = 0
-        files = [Path(p).resolve() for p in files]
-        if not paired and any(p.suffix.lower() == '.mov' for p in files) and any(p.suffix.lower() in {'.heic', '.heif', '.jpg', '.jpeg'} for p in files):
-            matcher = PairMatcher(files)
-            matcher.matched.connect(self.pairs_matched)
-            matcher.finished.connect(lambda worker=matcher: self.inspector_finished(worker))
-            self.inspectors.append(matcher)
-            matcher.start()
-            self.status.setText('正在后台识别 Live Photo 配对信息…')
-            self.refresh_controls()
-            return
-        for path in files:
-            path = Path(path).resolve()
-            suffix = path.suffix.lower()
-            kind = 'live' if suffix == '.livp' else 'video' if suffix in VIDEO_EXTENSIONS else 'image' if suffix in IMAGE_EXTENSIONS else None
-            if not kind or not path.is_file():
-                skipped += 1
-                continue
-            if any(job.path == path for job in self.jobs[kind]):
-                skipped += 1
-                continue
-            job = Job(path, status='待读取')
-            self.jobs[kind].append(job)
-            new.append(job)
-            self.render_job(kind, job)
-        if new:
-            kinds = {self.find_job(job.id)[0] for job in new}
-            if len(kinds) == 1:
-                self.tabs.setCurrentIndex(('video', 'image', 'live').index(next(iter(kinds))))
-            inspector = Inspector(new)
-            inspector.inspected.connect(self.inspected)
-            inspector.thumbnail.connect(self.thumbnail_ready)
-            inspector.finished.connect(lambda worker=inspector: self.inspector_finished(worker))
-            self.inspectors.append(inspector)
-            inspector.start()
-        self.status.setText(f'已添加 {len(new)} 个任务' + (f'，跳过 {skipped} 个重复或不支持的文件' if skipped else '') + '。')
-        self.refresh_controls()
-
-    def pairs_matched(self, pairs, remaining, error):
-        if self.closing:
-            return
-        new = []
-        for image, movie in pairs:
-            if any(j.inputs == (image, movie) for j in self.jobs['live']):
-                continue
-            job = Job(image, inputs=(image, movie), status='待读取')
-            self.jobs['live'].append(job)
-            new.append(job)
-            self.render_job('live', job)
-        if new:
-            inspector = Inspector(new)
-            inspector.inspected.connect(self.inspected)
-            inspector.thumbnail.connect(self.thumbnail_ready)
-            inspector.finished.connect(lambda worker=inspector: self.inspector_finished(worker))
-            self.inspectors.append(inspector)
-            inspector.start()
-            self.tabs.setCurrentIndex(2)
-        self.add_files(remaining, paired=True)
-        self.status.setText(f'识别到 {len(new)} 组 Live Photo。' + ('自动配对失败：' + error if error else '未配对素材可用手动配对按钮添加。'))
-
-    def find_job(self, id):
-        for kind, jobs in self.jobs.items():
-            for job in jobs:
-                if job.id == id:
-                    return kind, job
-        return None, None
 
     def choose_pair(self):
         if self.busy:
@@ -400,25 +581,17 @@ class MainWindow(QMainWindow):
         if any(j.inputs == inputs for j in self.jobs['live']):
             self.status.setText('这组 Live 配对已经在列表中。')
             return
-        job = Job(inputs[0], inputs=inputs, status='待读取')
-        self.jobs['live'].append(job)
-        self.render_job('live', job)
-        inspector = Inspector([job])
-        inspector.inspected.connect(self.inspected)
-        inspector.thumbnail.connect(self.thumbnail_ready)
-        inspector.finished.connect(lambda worker=inspector: self.inspector_finished(worker))
-        self.inspectors.append(inspector)
-        self.tabs.setCurrentIndex(2)
-        inspector.start()
-        self.refresh_controls()
+        self.add_scan(Scan(pairs=[inputs]))
 
     def selection_changed(self, kind):
-        if kind not in self.panels:
+        if self._loading_profile or kind not in self.panels:
             return
         rows = self.tables[kind].selectionModel().selectedRows()
-        self.details[kind].setVisible(bool(rows))
+        self.fit_task_details(kind)
         if not rows:
             self.details[kind].setText('选中一个任务，查看素材信息、输出参数和预计体积。')
+            return
+        if rows[0].row() >= len(self.jobs[kind]):
             return
         job = self.jobs[kind][rows[0].row()]
         info = job.info
@@ -427,44 +600,11 @@ class MainWindow(QMainWindow):
             return
         options = job.parameters if job.parameters and job.status in {'处理中', '完成'} else self.panels[kind].snapshot()
         if not hasattr(options,'format'):options=self.panels[kind].snapshot()
-        lines = [job.path.name, f'{info.width} × {info.height}  /  {human_size(info.size)}']
-        if info.duration:
-            lines[-1] += f'  /  {info.duration:.2f} 秒  /  {info.fps:.2f} fps'
-        if info.frames > 1:
-            lines[-1] += f'  /  {info.frames} 帧'
-        if info.video_codec:
-            lines.append(f'原始视频：{info.video_codec} · {info.video_bitrate//1000 if info.video_bitrate else "未知"} kbps；音频 {info.audio_bitrate//1000 if info.audio_bitrate else "未知"} kbps')
+        from .output_summary import source_lines, output_lines
+        lines = [job.path.name, *source_lines(info)]
         if info.bit_depth>8 or info.color_transfer in {'smpte2084','arib-std-b67'}:
             lines.append(f'源：{info.bit_depth} 位 / {info.color_transfer or "色彩信息未知"}；请确认输出位深和显示变化。')
-        from .resolution import resolve_options
-        if kind in {'video','image'}:
-            effective=resolve_options(info,options)
-            if getattr(options,'remux',False):
-                from dataclasses import replace
-                effective=replace(effective,width=info.width,height=info.height)
-            lines.append(f'输出：{options.format.upper()} · 预计 {effective.width} × {effective.height}'+('（偶数对齐）' if kind=='video' else ''))
-        else:
-            from dataclasses import replace
-            component=replace(info,kind='video',width=int(info.metadata.get('video_width',info.width)),height=int(info.metadata.get('video_height',info.height)),sample_aspect_ratio=info.metadata.get('video_sar','1/1'))
-            target_info=component if options.mode in {'video','animation'} else info
-            setting=options.video if options.mode=='video' else options.image
-            effective=resolve_options(target_info,setting)
-            lines.append(f'输出：{options.format.upper()} · 预计 {effective.width} × {effective.height}')
-            if options.mode in {'both','preserve'}:
-                video=resolve_options(component,options.video)
-                lines.append('视频：原始 MOV，尺寸与码率不变' if options.mode=='preserve' or options.video_copy else f'视频：{options.video.format.upper()} · 预计 {video.width} × {video.height}')
-        target = getattr(options, 'target_bytes', 0)
-        if target:
-            lines[-1] += '  /  体积上限 ' + human_size(target)
-        elif kind == 'video' and options.mode == 'bitrate':
-            audio = options.audio_bitrate if info.audio_codec and options.audio_codec not in {'none', 'copy'} else 0
-            if options.audio_codec == 'copy' and info.audio_codec:
-                lines[-1] += '  /  ' + str(options.bitrate) + ' kbps；原音频体积待测'
-            else:
-                expected = int((options.bitrate + audio) * 1000 * info.duration / 8 * 1.04)
-                lines[-1] += f'  /  {options.bitrate} kbps  /  预计约 {human_size(expected)}'
-        else:
-            lines[-1] += '  /  最终体积取决于素材和编码参数'
+        lines.extend(output_lines(info, options))
         if job.status == '完成':
             lines.append('已导出：' + human_size(job.output_size) + '  ·  ' + str(job.output))
         elif job.error:
@@ -479,101 +619,152 @@ class MainWindow(QMainWindow):
             job.info, job.error = info, error
             job.status = '失败' if error else '待处理'
             self.render_job(kind, job)
-            self.selection_changed(kind)
+            self._import_read += 1
+            if self._import_read % 8 == 0 or self._import_read == self._import_total:
+                self.import_status(f'正在读取素材  {self._import_read} / {self._import_total}')
+            if self.tables[kind].currentRow() == self._rows[id]:
+                self.selection_changed(kind)
+
+    @staticmethod
+    def thumbnail_icon(image):
+        # Windows styles otherwise apply the selection colour to the photo.
+        pixmap = QPixmap.fromImage(image)
+        icon = QIcon(pixmap)
+        icon.addPixmap(pixmap, QIcon.Selected)
+        return icon
 
     def thumbnail_ready(self, id, image):
         kind, job = self.find_job(id)
         if job and not image.isNull():
-            self.thumbnails[id] = QIcon(QPixmap.fromImage(image))
+            self.thumbnails[id] = self.thumbnail_icon(image)
             self.render_job(kind, job)
-
-    def inspector_finished(self, worker):
-        if worker in self.inspectors:
-            self.inspectors.remove(worker)
-        worker.deleteLater()
-        self.refresh_controls()
 
     def render_job(self, kind, job):
         table = self.tables[kind]
-        row = next((row for row in range(table.rowCount())
-                    if table.item(row, 0) and table.item(row, 0).data(Qt.UserRole) == job.id), None)
+        row = self._rows.get(job.id)
+        self._job_index[job.id] = (kind, job)
         if row is None:
             row = table.rowCount()
             table.insertRow(row)
             for col in range(7):
                 table.setItem(row, col, QTableWidgetItem())
             table.item(row, 0).setData(Qt.UserRole, job.id)
-            from .motion import TaskProgress
-            bar = TaskProgress()
-            bar.setRange(0, 100)
-            bar.setTextVisible(False)
-            bar.setFormat('%p%')
-            table.setCellWidget(row, 4, bar)
-            self.motion.fade(self.drop_hints[kind])
-        source_size = job.info.size if job.info else (job.path.stat().st_size if job.path.exists() else 0)
+            self._rows[job.id] = row
+            if row == 0:
+                self.motion.fade(self.drop_hints[kind])
+        source_size = job.info.size if job.info else 0
         result = '—'
         if job.status == '完成' and source_size:
             difference = (1 - job.output_size / source_size) * 100
             result = human_size(job.output_size) + (f' · 减少 {difference:.1f}%' if difference >= 0 else f' · 增大 {-difference:.1f}%')
-        values = [job.path.name, human_size(source_size),
+        values = [job.path.name, human_size(source_size) if source_size else '—',
                   f'{job.info.width} × {job.info.height}' if job.info else '—',
-                  ('文件夹' if job.output and job.output.is_dir() else job.output.suffix[1:] if job.output else self.panels[kind].format.currentData()).upper(),
+                  self.format_caption(kind,job),
                   '', job.status, result]
         for col, value in enumerate(values):
             if col != 4:
                 table.item(row, col).setText(value)
         table.item(row, 0).setToolTip(str(job.path))
-        table.item(row, 0).setIcon(self.thumbnails.get(job.id, QIcon(sketch_mark())))
+        table.item(row, 3).setToolTip(values[3])
+        if job.id in self.thumbnails:
+            table.item(row, 0).setIcon(self.thumbnails[job.id])
         table.item(row, 5).setToolTip(job.error or job.status)
         table.item(row, 6).setToolTip(str(job.output) if job.output else '')
-        bar = table.cellWidget(row, 4)
-        bar.motion.reduced = self.reduce_motion.isChecked()
-        bar.set_progress(job.progress, job.status)
-        color = '#514e45' if job.status == '完成' else '#9b5e4e' if job.status == '失败' else '#8a8273'
+        table.item(row,4).setData(Qt.UserRole, (job.status, job.progress))
+        table.item(row,4).setToolTip(job.error or job.status)
+        color = '#4e4e4e' if job.status == '完成' else '#444444' if job.status == '失败' else '#838383'
         table.item(row, 5).setForeground(QColor(color))
         if hasattr(self, "simple_page"):
-            self.simple_page.refresh()
+            self.simple_page.update_row(job)
+
+    def format_caption(self, kind, job=None):
+        from .models import LiveOptions
+        fixed = job.parameters if job and job.status in {'处理中','完成'} else None
+        if isinstance(fixed, LiveOptions):
+            if fixed.mode=='both':
+                return fixed.format.upper() + ' + ' + ('MOV' if fixed.video_copy else fixed.video.format.upper())
+            return '配对文件夹' if fixed.format=='folder' else fixed.format.upper()
+        if job and job.output:
+            return job.output.suffix[1:].upper() or '文件夹'
+        if fixed and hasattr(fixed,'format'):
+            return fixed.format.upper()
+        panel = self.panels[kind]
+        fmt = panel.format.currentData() or ''
+        if kind=='live' and panel.mode.currentData()=='both':
+            movie = panel.video_output.currentData() or 'original_mov'
+            return fmt.upper() + ' + ' + ('MOV' if movie=='original_mov' else movie.upper())
+        return '配对文件夹' if fmt=='folder' else fmt.upper()
 
     def update_formats(self, kind):
-        if not self.busy:
-            for job in self.jobs[kind]:
-                self.render_job(kind, job)
+        if not self.busy and not self._loading_profile:
+            caption = self.format_caption(kind)
+            if self._format_captions.get(kind) != caption:
+                # Changing a codec or quality must not repaint thousands of file rows.
+                self._format_captions[kind] = caption
+                table = self.tables[kind]
+                for job in self.jobs[kind]:
+                    row = self._rows.get(job.id)
+                    if row is not None and not job.output and job.status not in {'处理中','完成'}:
+                        item = table.item(row,3)
+                        if item and item.text()!=caption:
+                            item.setText(caption)
+                            item.setToolTip(caption)
             self.selection_changed(kind)
 
-    def remove_selected(self):
-        if self.busy:
-            return
-        table = self.tables[self.kind]
-        ids = {table.item(index.row(), 0).data(Qt.UserRole) for index in table.selectionModel().selectedRows()}
-        self.jobs[self.kind] = [job for job in self.jobs[self.kind] if job.id not in ids]
-        for row in range(table.rowCount() - 1, -1, -1):
-            if table.item(row, 0).data(Qt.UserRole) in ids:
-                table.removeRow(row)
-        self.refresh_controls()
+    def is_metadata_batch(self):
+        return getattr(getattr(self.worker,'request',None),'origin','') == 'information'
 
-    def clear_jobs(self):
-        if not self.busy:
-            self.jobs[self.kind].clear()
-            self.tables[self.kind].setRowCount(0)
-            self.refresh_controls()
+    def toggle_pause(self):
+        worker = self.worker
+        if not self.busy or not worker or self.closing:
+            return
+        worker.set_paused(not worker.paused)
+        self.pause.setText('继续处理' if worker.paused else '暂停队列')
+        self.status.setText('当前文件完成后暂停，可随时继续' if worker.paused else '正在处理…')
+        self.simple_page.update_summary()
+        if getattr(self,'controller',None):
+            self.controller.pet.update_progress()
+
+    def skip_current(self):
+        if self.busy and self.worker and not self.worker.waiting:
+            self.worker.cancel(False)
+
+    def cancel_batch(self):
+        if self.worker and self.busy:
+            self.worker.cancel()
+
+    def cancel_work(self):
+        if getattr(self,'controller',None):
+            self.controller.cancel_all()
+        elif self.worker and self.busy:
+            self.worker.cancel(True)
+
+    def remember_batch(self, worker):
+        if getattr(worker.request,'origin','') != 'information':
+            self.simple_page.batch_jobs = list(worker.jobs)
+            self.simple_page.last_request = worker.request
+        self.pause.setText('暂停队列')
+        self.status.setText(f'正在处理 {len(worker.jobs)} 项 · 本批次设置已锁定')
 
     def execute_request(self, request):
         if self.busy:
             return
         self.busy = True
         self.worker = BatchWorker.from_request(request)
+        self.remember_batch(self.worker)
         self.worker.updated.connect(self.job_updated)
         self.worker.summary.connect(self.batch_summary)
         self.worker.finished.connect(self.batch_finished)
         self.worker.start()
-        self.status.setText('正在转换 · 参数已固定，结果保存到原文件旁')
         self.refresh_controls()
 
-    def start_batch(self, retry_only=False):
-        if self.busy or self.inspectors or self.closing:
+    def start_batch(self, retry_only=False, selected_only=False):
+        if not self.can_import() or self.inspectors:
             return
-        pending = [job for job in self.jobs[self.kind]
-                   if (job.status == '失败' if retry_only else job.status != '完成')]
+        table = self.tables[self.kind]
+        scope = self.selected_jobs(self.kind) if selected_only else [
+            job for row,job in enumerate(self.jobs[self.kind]) if not table.isRowHidden(row)]
+        pending = [job for job in scope if (job.status == '失败' if retry_only else job.status != '完成')]
         if not pending:
             self.status.setText('没有待处理任务。已完成任务不会重复执行。')
             return
@@ -612,6 +803,7 @@ class MainWindow(QMainWindow):
             return
         self.busy = True
         self.worker = BatchWorker(pending, options, folder)
+        self.remember_batch(self.worker)
         self.worker.updated.connect(self.job_updated)
         self.worker.summary.connect(self.batch_summary)
         self.worker.finished.connect(self.batch_finished)
@@ -620,21 +812,20 @@ class MainWindow(QMainWindow):
         self.refresh_controls()
 
     def job_updated(self, id, status, progress, error, output, output_size):
+        if self.is_metadata_batch():
+            return
         kind, job = self.find_job(id)
         if job:
             # Worker owns the task state. Queued progress notifications can be
             # older than its latest verified result; never write them back.
             self.render_job(kind, job)
-
-            self.selection_changed(kind)
+            if self.tables[kind].currentRow() == self._rows.get(job.id):
+                self.selection_changed(kind)
 
     def batch_summary(self, completed, failed, cancelled):
         self.status.setText(f'处理结束：完成 {completed} 个，失败 {failed} 个，取消 {cancelled} 个。')
         self.feedback_timer.stop()
-        self.feedback.setText('本批次已结束 · 双击任务查看结果')
-        self.feedback.show()
-        self.motion.fade(self.feedback)
-        self.feedback_timer.start(2200)
+        self.motion.fade(self.status)
 
     def hide_feedback(self):
         effect = self.feedback.graphicsEffect()
@@ -644,7 +835,14 @@ class MainWindow(QMainWindow):
             self.feedback.hide()
 
     def batch_finished(self):
+        if self.worker and getattr(self.worker, 'request', None):
+            for item in self.worker.request.items:
+                if item.sibling and item.job.output:
+                    self._known_outputs.add(item.job.output.parent)
         self.busy = False
+        for kind, search in self.professional_search.items():
+            if search.text():
+                self.filter_professional(kind)
         self.refresh_controls()
 
     def refresh_controls(self):
@@ -652,26 +850,33 @@ class MainWindow(QMainWindow):
             self.simple_page.refresh()
         for kind, hint in self.drop_hints.items():
             count = len(self.jobs[kind])
-            hint.setText(f'已添加 {count} 个任务 · 可继续拖入文件' if count else '＋ 拖入文件，或点击「添加文件」\n选择格式与预设，再开始处理')
+            hint.setVisible(not count)
+            self.professional_search[kind].setVisible(bool(count))
+            self.professional_search[kind].setPlaceholderText(f'{count} 项 · 搜索文件或状态')
         unlocked = not self.busy and not self.closing and not getattr(self,'preparing',False)
         self.tabs.tabBar().setEnabled(unlocked)
         for kind in ('video', 'image', 'live'):
             self.panels[kind].setEnabled(unlocked)
-            for action in ('add', 'remove', 'clear', 'retry'):
-                self.findChild(QPushButton, action + '_' + kind).setEnabled(unlocked and (not self.inspectors or action == 'add'))
-        self.findChild(QPushButton, 'pair_live').setEnabled(unlocked)
-        self.output.setEnabled(unlocked)
-        self.browse.setEnabled(unlocked)
-        self.start.setEnabled(unlocked and not self.inspectors and bool(self.jobs[self.kind]))
+            self.update_actions(kind)
+            for action in ('add','folder'):
+                self.findChild(QPushButton, action+'_'+kind).setEnabled(unlocked and not self.inspectors)
+        self.findChild(QPushButton, 'pair_live').setEnabled(unlocked and not self.inspectors)
+        self.output.setEnabled(unlocked and not self.sibling_output.isChecked())
+        self.browse.setEnabled(unlocked and not self.sibling_output.isChecked())
+        self.pause.setVisible(self.busy and bool(self.worker) and len(self.worker.jobs)>1)
+        self.pause.setEnabled(self.busy and not self.closing)
+        self.start.setVisible(not self.busy)
         self.cancel_current.setEnabled(self.busy and not self.closing)
         self.cancel_all.setEnabled(self.busy and not self.closing)
         self.cancel_current.setVisible(self.busy)
         self.cancel_all.setVisible(self.busy)
         self.sibling_output.setEnabled(unlocked)
+        self.open_folder.setText('打开结果' if self.sibling_output.isChecked() else '打开目录')
 
     def mode_changed(self):
         if hasattr(self, 'start'):
             self.refresh_controls()
+            self.fit_task_details(self.kind)
             self.motion.fade(self.drop_hints[self.kind])
 
     def choose_output(self):
@@ -680,6 +885,17 @@ class MainWindow(QMainWindow):
             self.output.setText(folder)
 
     def open_output(self):
+        if self.sibling_output.isChecked():
+            jobs = [j for j in self.jobs[self.kind] if j.output and j.status=='完成']
+            if jobs:
+                open_results(self, jobs)
+            else:
+                self.status.setText('本类任务还没有结果，转换后可打开各原目录旁的结果文件夹。')
+            return
+        if not self.output.text().strip():
+            self.output_error.setText('请先选择输出目录。')
+            self.output_error.show()
+            return
         try:
             folder = Path(self.output.text()).resolve()
             folder.mkdir(parents=True, exist_ok=True)
@@ -687,22 +903,63 @@ class MainWindow(QMainWindow):
         except OSError as error:
             QMessageBox.warning(self, '无法打开目录', str(error))
 
+    def show_error(self, job):
+        from .preflight import classify_error
+        category = job.error_category or classify_error(job.error)
+        explanation = {
+            'permission': '请改用可写的输出目录，或关闭正在占用文件的程序。',
+            'target_size': '请提高体积上限，或调整分辨率后再试。',
+            'live_metadata': '检查照片与 MOV 是否是同一组。也可以选择普通照片＋视频。',
+            'hardware': '请尝试 CPU 编码，并检查设备驱动。',
+        }.get(category,'请核对原文件能否打开，并检查输出设置。')
+        message = QMessageBox(self)
+        message.setTextFormat(Qt.PlainText)
+        message.setWindowTitle('任务详情')
+        message.setText(job.path.name[:90])
+        message.setInformativeText((job.error or job.status)[:200]+'\n\n'+explanation)
+        message.setDetailedText(str(job.path)+'\n'+job.error)
+        message.exec()
+
     def show_job(self, kind, row):
         job = self.jobs[kind][row]
         if job.output and job.output.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(job.output)))
         elif job.error:
-            QMessageBox.information(self, '任务详情', job.error)
+            self.show_error(job)
+        else:
+            self.preview_current(job)
 
     def context_menu(self, kind, pos):
         table = self.tables[kind]
         row = table.rowAt(pos.y())
         if row < 0:
+            if self.removed and self.can_import() and not self.inspectors:
+                menu=QMenu(self)
+                menu.addAction('撤销上次移除    Ctrl+Z',self.undo_remove)
+                menu.exec(table.viewport().mapToGlobal(pos))
+                menu.deleteLater()
             return
+        job = self.jobs[kind][row]
         menu = QMenu(self)
-        menu.addAction('打开结果 / 查看原因', lambda: self.show_job(kind, row))
-        menu.addAction('打开原文件所在目录', lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.jobs[kind][row].path.parent))))
+        from .icons import apply_icon
+        apply_icon(menu.addAction('快速预览    空格',lambda:self.preview_current(job)),'eye')
+        def selected_details():
+            if job in self.jobs[kind]:
+                table.selectRow(self.jobs[kind].index(job))
+                self.open_task_details()
+        apply_icon(menu.addAction('完整详情    Alt+Enter',selected_details),'info')
+        menu.addAction('打开结果 / 查看原因', lambda: self.show_job(kind, row)).setEnabled(bool(job.output or job.error))
+        menu.addAction('打开原文件所在目录', lambda: open_path(self,job.path.parent))
+        if self.can_import() and not self.inspectors:
+            menu.addSeparator()
+            menu.addAction('仅处理选中',lambda:self.start_batch(selected_only=True))
+            menu.addAction('移除选中    Delete',self.remove_selected)
+            if self.removed:
+                menu.addAction('撤销上次移除    Ctrl+Z',self.undo_remove)
+            menu.addAction('清理本类已完成项',lambda:self.remove_ids({j.id for j in self.jobs[kind] if j.status=='完成'}))
+            menu.addAction('导出本类清单（CSV）',lambda:choose_report(self,self.jobs[kind]))
         menu.exec(table.viewport().mapToGlobal(pos))
+        menu.deleteLater()
 
     def start_hardware_detection(self):
         if not self.hardware_enabled or self.closing:
@@ -719,7 +976,7 @@ class MainWindow(QMainWindow):
         self.hardware_status.setText('硬件编码器：' + (' / '.join(labels) if labels else '未检测到可用硬件编码器') + ' · CPU 可用')
 
     def dragEnterEvent(self, event):
-        if not self.busy and event.mimeData().hasUrls():
+        if self.can_import() and any(u.isLocalFile() for u in event.mimeData().urls()):
             event.acceptProposedAction()
             self.set_drop_highlight(True)
 
@@ -729,12 +986,7 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, event):
         self.set_drop_highlight(False)
-        if self.ui_mode=='information':
-            self.information_page.add_paths([Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()])
-            event.acceptProposedAction()
-            return
-        if not self.busy:
-            self.add_files([Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()])
+        if self.import_mime(event.mimeData()):
             event.acceptProposedAction()
 
     def set_drop_highlight(self, active):
@@ -744,8 +996,9 @@ class MainWindow(QMainWindow):
             hint.style().polish(hint)
         self.motion.fade(self.drop_hints[self.kind])
         if hasattr(self, 'simple_page'):
-            hint = self.simple_page.drop
+            hint = self.information_page.drop if self.ui_mode == 'information' else self.simple_page.drop
             hint.setProperty('receiving',active)
+            hint.animate_mark(active)
             hint.style().unpolish(hint)
             hint.style().polish(hint)
             self.motion.fade(hint)
@@ -756,17 +1009,24 @@ class MainWindow(QMainWindow):
         self.ui_mode = mode
         if hasattr(self, 'simple_page'):
             self.view_stack.setCurrentWidget(self.simple_page if mode == 'simple' else self.advanced_page if mode=='advanced' else self.information_page)
-            self.setMinimumSize(680, 500) if mode == 'simple' else self.setMinimumSize(980, 640)
+            self.setMinimumSize(680 if mode == 'simple' else 812, 410)
+            available = self.screen().availableGeometry()
             if mode == 'simple' and not self.isVisible():
-                available = self.screen().availableGeometry()
-                self.resize(min(820, available.width()-40), min(700, available.height()-40))
+                self.resize(min(820, available.width()-40), min(700, available.height()-52))
+            elif mode != 'simple' and not self.isMaximized() and not self.isFullScreen():
+                if self.width() < 920:
+                    self.resize(max(self.width(), min(980, available.width()-32)), self.height())
+                    self.fit_screen()
             self.simple_page.form.sync()
+            self.simple_page.adjust_density()
         self.simple_button.setChecked(mode == 'simple')
         self.advanced_button.setChecked(mode == 'advanced')
         self.information_button.setChecked(mode=='information')
-        self.mode_hint.setText('选格式、选预设，即可开始。' if mode == 'simple' else '完整参数 · 切回小白模式仍会保留设置' if mode=='advanced' else '查看与编辑元数据 · 原画质副本')
+        self.mode_hint.setText('按步骤批量转换' if mode == 'simple' else '精调参数 · 跨模式保留' if mode=='advanced' else '编辑信息 · 原画质副本')
         for panel in self.panels.values():
             panel.set_ui_mode('advanced' if mode=='information' else mode, animate)
+        if mode=='advanced':
+            self.fit_task_details(self.kind)
         if animate:
             self.motion.fade(self.mode_hint)
             if hasattr(self,'view_stack'):
@@ -777,9 +1037,6 @@ class MainWindow(QMainWindow):
         for panel in self.panels.values():
             panel.motion.set_reduced(reduced)
             panel.set_ui_mode(self.ui_mode, False)
-        for table in self.tables.values():
-            for row in range(table.rowCount()):
-                table.cellWidget(row, 4).motion.set_reduced(reduced)
         if reduced:
             for effect in self.findChildren(__import__('PySide6.QtWidgets', fromlist=['QGraphicsOpacityEffect']).QGraphicsOpacityEffect):
                 effect.setOpacity(1.)
@@ -787,12 +1044,17 @@ class MainWindow(QMainWindow):
     def load_settings(self):
         try:
             data = json.loads(self.settings_path.read_text(encoding='utf-8'))
-            if isinstance(data.get('output'), str):
+            if not isinstance(data, dict):
+                raise ValueError('设置文件应为对象')
+            if (data.get('output_is_default') is not True and isinstance(data.get('output'), str)
+                    and data['output'].strip() and '\x00' not in data['output']):
                 self.output.setText(data['output'])
             from .preferences import normalize_ui,normalize_desktop
+            from .profiles import clean_profiles
+            self.profiles=clean_profiles(data.get('profiles',{}))
             self.desktop_preferences = normalize_desktop(data.get('desktop', {}))
             self.ui_preferences=normalize_ui(data.get('ui',{}))
-            self.sibling_output.setChecked(bool(data.get('sibling_output', False)))
+            self.sibling_output.setChecked(data.get('sibling_output') is True)
             raw_ui=data.get('ui') if isinstance(data.get('ui'),dict) else {}
             presets=raw_ui.get('presets') if isinstance(raw_ui.get('presets'),dict) else {}
             reduced=raw_ui.get('reduce_motion',False)
@@ -801,16 +1063,24 @@ class MainWindow(QMainWindow):
                 panel = self.panels[kind]
                 preset = presets.get(kind, 'balanced')
                 panel.presets.setCurrentIndex(max(0, panel.presets.findData(preset)))
-                panel.restore(data.get(kind, {}))
-                panel.refresh_summary()
+                try:
+                    raw = data.get(kind)
+                    panel.restore(raw if isinstance(raw, dict) else {})
+                    panel.refresh_summary()
+                except (ValueError, TypeError, AttributeError, OverflowError, KeyError):
+                    logging.warning('%s 偏好部分损坏，继续载入其他设置', kind, exc_info=True)
         except FileNotFoundError:
             pass
         except Exception:
             logging.warning('配置损坏，恢复默认设置', exc_info=True)
 
     def save_settings(self):
+        if self.safe_mode:
+            return True
         try:
             data = {'version': 5, 'desktop': getattr(getattr(self, 'controller', None), 'preferences', getattr(self, 'desktop_preferences', {})), 'sibling_output': self.sibling_output.isChecked(), 'ui': {**self.ui_preferences,'reduce_motion': self.reduce_motion.isChecked(), 'presets': {kind: panel.presets.currentData() for kind, panel in self.panels.items()}}, 'output': self.output.text(), **{kind: asdict(self.panels[kind].snapshot()) for kind in ('video', 'image', 'live')}}
+            data['profiles'] = self.profiles
+            data['output_is_default'] = Path(self.output.text()) == output_home(self.home)
             data['live']['format_memory']=dict(self.panels['live'].format_memory)
             self.settings_path.parent.mkdir(parents=True, exist_ok=True)
             temp = self.settings_path.with_suffix('.json.tmp')
@@ -827,9 +1097,9 @@ class MainWindow(QMainWindow):
         from PySide6.QtWidgets import QFormLayout
         self.setStyleSheet(presentation_style(self.ui_preferences))
         compact=self.ui_preferences['density']=='compact'
-        self.tabs.tabBar().set_dimensions(self.ui_preferences.get('navigation_width',150),60 if compact else 78)
         for table in self.tables.values():
             table.verticalHeader().setDefaultSectionSize(max(52 if compact else 66,table.fontMetrics().height()+32))
+            table.setMinimumHeight(max(130, table.horizontalHeader().sizeHint().height()+table.verticalHeader().defaultSectionSize()+6))
             for col in (2,3,5,6):table.setColumnHidden(col,not self.ui_preferences.get('detailed_columns',False))
             table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Interactive if self.ui_preferences.get('detailed_columns',False) else QHeaderView.Stretch)
             table.horizontalHeader().setMinimumSectionSize(80)
@@ -838,16 +1108,27 @@ class MainWindow(QMainWindow):
             table.setColumnWidth(1,max(90,table.fontMetrics().horizontalAdvance('原始大小')+24))
             other=sum(table.columnWidth(col) for col in range(1,7) if not table.isColumnHidden(col))
             table.setColumnWidth(0,max(160,table.viewport().width()-other-2))
+            self.fit_columns(table)
+        self.adapt_header()
+        QTimer.singleShot(0, lambda: self.fit_task_details(self.kind) if not self.closing else None)
+        for caption in self.information_page.common_body.findChildren(QLabel,'fieldName'):
+            caption.setFixedWidth(max(98,caption.fontMetrics().horizontalAdvance('设备品牌')+14))
         for form in self.findChildren(QFormLayout):
             form.setVerticalSpacing(self.ui_preferences.get('spacing',12))
             for row in range(form.rowCount()):
                 item=form.itemAt(row,QFormLayout.LabelRole)
                 label=item.widget() if item else None
                 if isinstance(label,QLabel):
-                    label.setWordWrap(True); label.setMaximumWidth(16777215 if form.rowWrapPolicy()==QFormLayout.WrapAllRows else 145); label.setMinimumWidth(0 if form.rowWrapPolicy()==QFormLayout.WrapAllRows else 90)
+                    # Rows may switch to a stacked layout on resize. Don't constrain
+                    # the label to the width it had before stacking.
+                    label.setWordWrap(False)
+                    label.setMinimumWidth(0)
+                    label.setMaximumWidth(16777215)
         for widget in self.findChildren(__import__('PySide6.QtWidgets',fromlist=['QCheckBox']).QCheckBox):
             if hasattr(widget,'heightForWidth') and widget.__class__.__name__=='WrappedCheckBox':widget.updateGeometry()
         self.output.setToolTip(self.output.text())
+        if hasattr(self,'simple_page'):
+            self.simple_page.adjust_density()
 
     def apply_splitters(self):
         self._applying_splitters=True
@@ -874,12 +1155,17 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, '使用说明', '添加或拖入文件 → 选择输出格式和参数 → 开始处理。\n原文件保留。失败任务双击查看原因。\n硬件编码故障时选择 CPU 后重试。')
 
     def closeEvent(self, event):
+        previews=self.close_preview()
         controller = getattr(self, 'controller', None)
         if controller and not controller.exiting:
             self.save_settings()
-            self.hide()
             if controller.preferences.get('visible',True):
                 controller.pet.show()
+            if controller.pet.isVisible() or controller.tray.isVisible():
+                self.hide()
+            else:
+                # Kiosk shells may have no notification area. Leave a way back.
+                self.showMinimized()
             event.ignore()
             return
         self.closing = True
@@ -890,7 +1176,7 @@ class MainWindow(QMainWindow):
             inspector.cancel_event.set()
         if self.detector:
             self.detector.cancel_event.set()
-        threads = [*self.inspectors, self.worker, self.detector,*getattr(getattr(self,'information_page',None),'loaders',[])]
+        threads = [*previews, *self.inspectors, self.worker, self.detector,*getattr(getattr(self,'information_page',None),'loaders',[])]
         if any(thread and thread.isRunning() for thread in threads):
             self.status.setText('正在停止后台任务并清理临时文件…')
             self.refresh_controls()

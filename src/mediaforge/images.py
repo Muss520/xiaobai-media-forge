@@ -7,6 +7,10 @@ from .formats import IMAGE_FORMATS, ANIMATED_FORMATS, register_images
 register_images()
 
 
+class ImageBudgetError(ValueError):
+    """The requested format and allowed adjustments exhausted the image budget."""
+
+
 class Cancelled(Exception):
     pass
 
@@ -22,6 +26,9 @@ def process_image(info: MediaInfo, options: ImageOptions, destination: Path,
     options=resolve_options(info,options)
     if info.path.resolve() == destination.resolve():
         raise ValueError('输出文件不能覆盖原文件')
+    if options.format == 'heic':
+        from .formats import require_heif
+        require_heif()
     if options.format not in IMAGE_FORMATS:
         raise ValueError('不支持的图片输出格式')
     if not 1 <= options.quality <= 100 or not 0 <= options.png_level <= 9 or options.target_bytes < 0:
@@ -144,7 +151,7 @@ def process_image(info: MediaInfo, options: ImageOptions, destination: Path,
                     encode(best)
                     break
             if not options.auto_resize or attempts >= 16 or min(frames[0].size) <= 8:
-                raise ValueError('无法达到目标体积；请提高体积上限、选择有损格式或允许自动缩小尺寸')
+                raise ImageBudgetError('无法达到目标体积，请提高体积上限、选择有损格式或允许自动缩小尺寸')
             frames = [f.resize((max(1, int(f.width * .8)), max(1, int(f.height * .8))),
                                Image.Resampling.LANCZOS) for f in frames]
             progress(min(85, 20 + attempts * 4))
@@ -155,8 +162,11 @@ def process_image(info: MediaInfo, options: ImageOptions, destination: Path,
             if animated:
                 groups=[]
                 for frame,duration in zip(frames,durations):
+                    check_cancel(cancel)
                     duration=max(1,int(duration))
-                    fingerprint=frame.tobytes()
+                    # One compact digest per frame instead of a second full RGBA image.
+                    from hashlib import blake2s
+                    fingerprint=blake2s(frame.tobytes(), digest_size=16).digest()
                     if groups and groups[-1][0]==fingerprint:
                         groups[-1][2]+=duration
                     else:
@@ -192,9 +202,8 @@ def process_image(info: MediaInfo, options: ImageOptions, destination: Path,
                         raise ValueError('动图画面差异超出编码容差')
                 if abs(actual_duration-sum(max(1,int(d)) for d in durations))>(10 if result.format=='GIF' else 2):
                     raise ValueError('动图总时长验证失败，请使用时序精度更高的 WebP/APNG')
-            for i in range(getattr(result, 'n_frames', 1)):
+            else:
                 check_cancel(cancel)
-                result.seek(i)
                 result.load()
         if options.target_bytes and temp.stat().st_size > options.target_bytes:
             raise ValueError('图片输出超过目标体积')

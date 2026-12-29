@@ -62,12 +62,13 @@ def make_request(jobs, options, folder_name='', output=None, origin='simple',pre
     return BatchRequest(tuple(items), origin, folder_name)
 
 
-def retry_request(request,transform=lambda value:value,prefix='转换结果'):
+def retry_request(request,transform=lambda value:value,prefix='转换结果', *, include=None):
     """Keep per-file frozen settings and the original save policy on every retry."""
     name=validate_folder_name(request.folder_name or validate_folder_name(prefix)+datetime.now().strftime('_%Y%m%d_%H%M%S'))
     folders={}; items=[]
     for item in request.items:
-        if item.job.status!='失败':continue
+        if item.job.status != '失败' or (include is not None and item.job.id not in include):
+            continue
         folder=item.folder
         if item.sibling:
             if folder not in folders:

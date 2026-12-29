@@ -41,6 +41,9 @@ if (-not (Test-Path -LiteralPath $taskPython)) {
 if (Test-Path -LiteralPath '.\downloads\wheels') { & $taskPython -m pip install --no-index --find-links '.\downloads\wheels' -r '.\requirements.lock.txt' }
 else { & $taskPython -m pip install -r '.\requirements.lock.txt' }
 if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+if (Test-Path -LiteralPath '.\downloads\dev-wheels') { & $taskPython -m pip install --no-index --find-links '.\downloads\dev-wheels' -r '.\requirements-dev.lock.txt' }
+else { & $taskPython -m pip install -r '.\requirements-dev.lock.txt' }
+if ($LASTEXITCODE -ne 0) { throw 'Verification dependency installation failed' }
 $taskBrandJson = & $taskPython -c "import sys,json;sys.path.insert(0,'src');from mediaforge.product import NAME,EXE_NAME,ARCHIVE_NAME,LAUNCHER_NAME;print(json.dumps(dict(name=NAME,exe=EXE_NAME,archive=ARCHIVE_NAME,launcher=LAUNCHER_NAME)))"
 if ($LASTEXITCODE -ne 0) { throw 'Cannot load product information' }
 $taskProduct = $taskBrandJson | ConvertFrom-Json
@@ -89,32 +92,23 @@ $portableFolder = if ($taskClassified) { Join-Path $taskProject '软件程序\Me
 $taskPublishAbsolute=[IO.Path]::GetFullPath($portableFolder)
 if (-not $taskPublishAbsolute.StartsWith($taskProject+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected portable output path' }
 New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($taskPublishAbsolute)) | Out-Null
-if (Test-Path -LiteralPath $portableFolder) {
-    # Overwrite generated payload only; retain user data/media in the portable folder.
-    Copy-Item -LiteralPath (Join-Path $builtFolder $taskProduct.exe) -Destination $portableFolder -Force
-    Copy-Item -LiteralPath (Join-Path $builtFolder '_internal') -Destination $portableFolder -Recurse -Force
-} else {
-    Move-Item -LiteralPath $builtFolder -Destination $portableFolder
-}
-Copy-Item -LiteralPath (Join-Path $taskDocs '使用说明.txt'),(Join-Path $taskDocs 'LICENSE.txt') -Destination $portableFolder
-Copy-Item -LiteralPath $taskLicenses -Destination $portableFolder -Recurse -Force
-$sourcePackage = Join-Path $portableFolder '源码'
-New-Item -ItemType Directory -Force -Path $sourcePackage | Out-Null
-Copy-Item -LiteralPath '.\src','.\tests','.\scripts' -Destination $sourcePackage -Recurse -Force
-New-Item -ItemType Directory -Force -Path (Join-Path $sourcePackage 'docs') | Out-Null
-Get-ChildItem -LiteralPath $taskDocs -Force | Copy-Item -Destination (Join-Path $sourcePackage 'docs') -Recurse -Force
-Copy-Item -LiteralPath '.\requirements.lock.txt','.\pytest.ini','.\build.ps1',(Join-Path $taskDocs 'LICENSE.txt'),(Join-Path $taskDocs '使用说明.txt') -Destination $sourcePackage
-Copy-Item -LiteralPath '.\requirements-dev.lock.txt' -Destination $sourcePackage
-New-Item -ItemType Directory -Force -Path (Join-Path $sourcePackage 'assets') | Out-Null
-Copy-Item -LiteralPath '.\assets\xiaobai-frames.png','.\assets\xiaobai-logo.png','.\assets\xiaobai-atlas.png','.\assets\xiaobai-states.json','.\assets\mediaforge.ico','.\assets\mediaforge.png','.\assets\pixel-cat-sheet.png','.\assets\chevron-down.svg','.\assets\chevron-up.svg','.\assets\check.svg' -Destination (Join-Path $sourcePackage 'assets')
-Copy-Item -LiteralPath '.\assets\xiaobai-actions-38-source.png' -Destination (Join-Path $sourcePackage 'assets')
-Copy-Item -LiteralPath '.\assets\chevron-left.svg','.\assets\chevron-right.svg' -Destination (Join-Path $sourcePackage 'assets')
-Copy-Item -LiteralPath '.\assets\sounds' -Destination (Join-Path $sourcePackage 'assets') -Recurse -Force
-Copy-Item -LiteralPath '.\assets\support' -Destination (Join-Path $sourcePackage 'assets') -Recurse -Force
-New-Item -ItemType Directory -Force -Path (Join-Path $sourcePackage 'tools') | Out-Null
-Copy-Item -LiteralPath '.\tools\ffmpeg-manifest.json','.\tools\exiftool-manifest.json' -Destination (Join-Path $sourcePackage 'tools')
-Copy-Item -LiteralPath $taskLicenses -Destination $sourcePackage -Recurse -Force
-# The included build script reuses binaries/font from ../_internal to avoid duplicate payloads.
+# Assemble a clean release independently of the user's installed copy.
+& $taskPython '.\scripts\stage_source.py' $builtFolder
+if ($LASTEXITCODE -ne 0) { throw 'Source and license staging failed' }
+$compatLines = @('@echo off','chcp 65001 >nul','setlocal','echo 请先从托盘彻底退出已打开的实例。兼容启动使用临时偏好，不覆盖正常设置。',
+    ('if not exist "%~dp0'+$taskProduct.exe+'" goto missing'),
+    'if not exist "%~dp0_internal\python312.dll" goto missing',
+    'if not exist "%~dp0_internal\PySide6\plugins\platforms\qwindows.dll" goto missing',
+    ('start "" /wait "%~dp0'+$taskProduct.exe+'" --safe-mode'),
+    'if not errorlevel 1 exit /b 0',
+    'echo 启动未完成，请检查 Windows 版本、磁盘可用空间和程序文件是否完整。','pause','exit /b 1',
+    ':missing','echo 软件文件不全。请先将整个 ZIP 解压到本地文件夹，再运行。','pause','exit /b 1')
+[IO.File]::WriteAllText((Join-Path $builtFolder '兼容启动.cmd'),($compatLines -join "`r`n")+"`r`n",[Text.UTF8Encoding]::new($false))
+New-Item -ItemType Directory -Force -Path $portableFolder | Out-Null
+# Only update the packaged files. Do not touch local data or unrelated files.
+Get-ChildItem -LiteralPath $builtFolder -Force | Copy-Item -Destination $portableFolder -Recurse -Force
+& $taskPython '.\scripts\verify_compiled_36.py'
+if ($LASTEXITCODE -ne 0) { throw 'Frozen source verification failed' }
 & $taskPython '.\scripts\verify_portable.py'
 if ($LASTEXITCODE -ne 0) { throw 'Native portable media verification failed; ZIP stopped' }
 & $taskPython '.\scripts\verify_moved.py'
@@ -131,17 +125,12 @@ if ($taskClassified) {
     if (Test-Path -LiteralPath $legacyLauncher) { Remove-Item -LiteralPath $legacyLauncher }
 }
 # Include the report generated by the actual EXE, not a source-only report.
-Copy-Item -LiteralPath (Join-Path $taskDocs '成品启动验证.json'),(Join-Path $taskDocs '移动目录验证.json'),(Join-Path $taskDocs '成品界面.png'),(Join-Path $taskDocs '成品小猫设置.png'),(Join-Path $taskDocs '成品信息模式.png') -Destination (Join-Path $sourcePackage 'docs') -Force
-Get-ChildItem -LiteralPath $taskDocs -Filter '成品*二维码*.png' | Copy-Item -Destination (Join-Path $sourcePackage 'docs') -Force
-Get-ChildItem -LiteralPath $taskDocs -Filter '成品收款码_*.png' | Copy-Item -Destination (Join-Path $sourcePackage 'docs') -Force
-Copy-Item -LiteralPath (Join-Path $taskDocs '成品作者与打赏.png') -Destination (Join-Path $sourcePackage 'docs') -Force
-foreach ($taskShot in @('成品声音设置.png','成品逗猫棒.png','成品抛接球.png')) {
-    Copy-Item -LiteralPath (Join-Path $taskDocs $taskShot) -Destination (Join-Path $sourcePackage 'docs') -Force
-}
-& $taskPython '.\scripts\archive.py' $portableFolder (Join-Path $taskRelease $taskProduct.archive)
+& $taskPython '.\scripts\archive.py' $builtFolder (Join-Path $taskRelease $taskProduct.archive)
 if ($LASTEXITCODE -ne 0) { throw 'ZIP creation failed' }
-$zipHash = (Get-FileHash -LiteralPath (Join-Path $taskRelease $taskProduct.archive) -Algorithm SHA256).Hash.ToLowerInvariant()
-Set-Content -LiteralPath (Join-Path $taskRelease ([IO.Path]::ChangeExtension($taskProduct.archive,'.sha256'))) -Value ($zipHash + '  '+$taskProduct.archive) -Encoding utf8
+& $taskPython '.\scripts\verify_delivery_40.py'
+if ($LASTEXITCODE -ne 0) { throw 'Release verification failed' }
+& $taskPython '.\scripts\verify_unpacked_40.py'
+if ($LASTEXITCODE -ne 0) { throw 'Fresh ZIP extraction check failed' }
 if ($taskProduct.archive -ne 'MediaForge-Windows-x64.zip') {
     foreach ($legacyRelease in @('MediaForge-Windows-x64.zip','MediaForge-Windows-x64.sha256')) {
         $legacyReleasePath=Join-Path $taskRelease $legacyRelease

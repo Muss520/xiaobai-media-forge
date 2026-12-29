@@ -1,6 +1,6 @@
 # 公开测试配对
 
-`keyPhoto.heic` 使用生成的彩色条纹，`pairedVideo.mov` 使用 FFmpeg 测试图与 440 Hz 正弦波音频。
+`keyPhoto.heic` 使用固定随机种子生成的彩色噪点，`pairedVideo.mov` 使用 FFmpeg 测试图与 440 Hz 正弦波音频。照片具有足够复杂度，可验证整组体积上限、失败清理与自动缩小流程。
 
 照片的 Apple maker note 仅包含固定测试配对标识。MOV 使用相同配对标识和一个通用 still-image-time 标记；不包含原始照片、视频、录音、GPS、拍摄日期或相机运动数据。
 

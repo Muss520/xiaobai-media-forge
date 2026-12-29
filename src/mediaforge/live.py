@@ -11,8 +11,8 @@ import zipfile
 from .models import MediaInfo, LiveOptions, ImageOptions
 from .paths import app_home,runtime_home, tool_path, temporary_output
 from .probe import probe, run_tool
-from .images import process_image, check_cancel
-from .video import process_video
+from .images import process_image, check_cancel, ImageBudgetError
+from .video import process_video, minimum_video_bytes
 
 MAX_PACKAGE_BYTES = 2 * 1024**3
 
@@ -107,7 +107,7 @@ def components(path, inputs=(), cancel=None):
 
 def inspect_live(path, inputs=(), cancel=None):
     with components(path, inputs, cancel) as (image, movie):
-        picture, video = probe(image), probe(movie)
+        picture, video = probe(image, cancel), probe(movie, cancel)
         # Ordinary exports remain possible for packages that lack Apple's metadata.
         size = Path(path).stat().st_size if Path(path).suffix.lower() == '.livp' else picture.size + video.size
         return replace(picture, path=Path(path), kind='live', size=size, duration=video.duration,
@@ -128,24 +128,51 @@ def copy_cancelled(source, destination, cancel, progress=None):
                 progress(int(copied/max(1,size)*100))
 
 
+def photo_allowances(options, video):
+    """Return preferred and hard photo limits. The video receives all unused bytes."""
+    total = options.target_bytes
+    if not total:
+        return 0, 0
+    if options.video_copy:
+        space = total - video.size
+        if space <= 0:
+            raise ValueError('整组体积上限无法容纳原始 MOV，请提高或取消上限')
+        return space, space
+    minimum = minimum_video_bytes(video, options.video)
+    hard = total - minimum
+    if hard <= 0:
+        raise ValueError('整组体积过小，无法容纳视频、音频和照片，请提高上限或移除音频')
+    adjustable = (options.image.auto_resize or options.format in ('jpg','heic','avif') or
+                  (options.format=='webp' and not options.image.lossless))
+    # Keep some room above the absolute codec floor for motion. If the
+    # photo cannot meet that preference, use the full feasible allowance.
+    margin = min(hard // 3, max(0, video.size - minimum)) if adjustable else 0
+    return hard - margin, hard
+
+
 def process_live(job, options: LiveOptions, destination, cancel, progress):
     from .animation import video_to_animation
     root = runtime_home() / 'temp'
     with components(job.path, job.inputs, cancel) as (image, movie), TemporaryDirectory(prefix='live-export-', dir=root) as folder:
         from .resolution import resolve_live
-        options=resolve_live(options,probe(image),probe(movie))
+        picture, video = probe(image, cancel), probe(movie, cancel)
+        options = resolve_live(options, picture, video)
         check_cancel(cancel)
         if options.mode == 'both':
-            stage = destination.with_name('.' + destination.name + '.' + uuid.uuid4().hex + '.partial')
+            stage = destination.with_name('.' + uuid.uuid4().hex + '.partial')
+            stage.mkdir()
             try:
-                stage.mkdir()
-                picture, video = probe(image), probe(movie)
-                allowance = options.target_bytes - video.size if options.target_bytes and options.video_copy else 0
-                if options.target_bytes and options.video_copy and allowance <= 0:
-                    raise ValueError('整组体积上限无法容纳原始 MOV，请提高或取消上限')
+                allowance, hard_limit = photo_allowances(options, video)
                 params = replace(options.image,format=options.format,target_bytes=allowance,animation='first')
                 photo_out, movie_out = stage / ('photo.' + options.format), stage / ('photo.mov' if options.video_copy else 'photo.' + options.video.format)
-                process_image(picture,params,photo_out,cancel,lambda p:progress(int(p*.6)))
+                try:
+                    process_image(picture, params, photo_out, cancel, lambda p: progress(int(p*.55)))
+                except ImageBudgetError:
+                    if allowance == hard_limit:
+                        raise
+                    check_cancel(cancel)
+                    process_image(picture, replace(params,target_bytes=hard_limit), photo_out,
+                                  cancel, lambda p:progress(55+int(p*.05)))
                 if options.video_copy:
                     copy_cancelled(movie,movie_out,cancel,lambda p:progress(60+int(p*.3)))
                 else:
@@ -164,10 +191,10 @@ def process_live(job, options: LiveOptions, destination, cancel, progress):
                     return value.digest()
                 if options.video_copy and digest(movie)!=digest(movie_out):
                     raise ValueError('原始 MOV 复制验证失败')
-                probe(movie_out)
-                probe(photo_out)
+                probe(movie_out, cancel)
+                probe(photo_out, cancel)
                 if options.target_bytes and photo_out.stat().st_size+movie_out.stat().st_size>options.target_bytes:
-                    raise ValueError('照片与原始 MOV 合计超过体积上限')
+                    raise ValueError('照片与视频合计超过体积上限，请提高上限或调整照片尺寸')
                 check_cancel(cancel)
                 destination.rmdir()
                 stage.replace(destination)
@@ -177,13 +204,13 @@ def process_live(job, options: LiveOptions, destination, cancel, progress):
                 if stage.exists():
                     shutil.rmtree(stage)
         if options.mode == 'image':
-            process_image(probe(image), options.image, destination, cancel, progress)
+            process_image(picture, options.image, destination, cancel, progress)
             return (destination,)
         if options.mode == 'video':
-            process_video(probe(movie), options.video, destination, cancel, progress)
+            process_video(video, options.video, destination, cancel, progress)
             return (destination,)
         if options.mode == 'animation':
-            video_to_animation(probe(movie), options.image, destination, cancel, progress, options.animation_fps)
+            video_to_animation(video, options.image, destination, cancel, progress, options.animation_fps)
             return (destination,)
         if options.mode != 'preserve' or options.image.format not in {'jpg', 'heic'}:
             raise ValueError('保留 Live 的照片格式请选择 JPEG 或 HEIC')
@@ -220,9 +247,9 @@ def process_live(job, options: LiveOptions, destination, cancel, progress):
             if options.target_bytes and sum(p.stat().st_size for p in (output_image, output_video)) > options.target_bytes:
                 raise ValueError('保留配对元数据后超过目标体积，请提高上限')
             # Create staging beside destination to keep rename on the same volume.
-            stage = destination.with_name('.' + destination.name + '.' + uuid.uuid4().hex + '.partial')
+            stage = destination.with_name('.' + uuid.uuid4().hex + '.partial')
+            stage.mkdir()
             try:
-                stage.mkdir()
                 for source in (output_image, output_video):
                     copy_cancelled(source, stage / source.name, cancel)
                 check_cancel(cancel)
@@ -257,13 +284,44 @@ def match_pairs(paths, cancel=None):
     movies = [Path(p) for p in paths if Path(p).suffix.lower() == '.mov']
     if not photos or not movies:
         return [], list(paths)
-    records = exif_data(photos + movies, cancel)
-    by_path = {Path(r['SourceFile']).resolve(): r.get('ContentIdentifier') for r in records}
+    # Limit each invocation and isolate a broken file from other pairs.
+    from collections import defaultdict
+    from .images import Cancelled
+    import logging
+    candidates = photos + movies
+    by_path = {}
+
+    def read_group(group):
+        if cancel is not None:
+            check_cancel(cancel)
+        try:
+            records = exif_data(group, cancel)
+        except Cancelled:
+            raise
+        except ValueError:
+            if len(group) == 1:
+                logging.info('跳过无法配对的文件 %s', group[0])
+                return
+            middle = len(group) // 2
+            read_group(group[:middle])
+            read_group(group[middle:])
+            return
+        for record in records:
+            identifier = record.get('ContentIdentifier')
+            if isinstance(identifier, str) and identifier:
+                by_path[Path(record['SourceFile']).resolve()] = identifier
+
+    for start in range(0, len(candidates), 48):
+        read_group(candidates[start:start + 48])
+    by_id = defaultdict(list)
+    for movie in movies:
+        identifier = by_path.get(movie.resolve())
+        if identifier:
+            by_id[identifier].append(movie)
     pairs, used = [], set()
     for photo in photos:
-        identifier = by_path.get(photo.resolve())
-        candidates = [m for m in movies if identifier and by_path.get(m.resolve()) == identifier and m not in used]
-        if len(candidates) == 1:
-            pairs.append((photo, candidates[0]))
-            used.update((photo, candidates[0]))
+        matches = by_id.get(by_path.get(photo.resolve()), ())
+        if len(matches) == 1 and matches[0] not in used:
+            pairs.append((photo, matches[0]))
+            used.update((photo, matches[0]))
     return pairs, [p for p in paths if Path(p) not in used]

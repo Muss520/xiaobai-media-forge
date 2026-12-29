@@ -186,9 +186,21 @@ def test_pet_failure_retry_keeps_its_original_parameters(qt_app,tmp_path):
     controller.show_result(request,0,1,0)
     button=next(b for b in controller.feedback.findChildren(QPushButton) if b.text()=='按本次需求重试')
     button.click()
-    assert captured[0].items[0].parameters.quality==61
-    controller.request_exit()
-    QTest.qWait(50)
+    try:
+        # Retry also rechecks files which may have been moved or replaced.
+        deadline=time.monotonic()+5
+        while not (controller.checks and controller.checks[0].details_ready) and time.monotonic()<deadline:
+            QTest.qWait(15)
+            time.sleep(.002)
+        check=controller.checks[0]
+        assert check.details_ready and check.findings[0].blocking and not captured
+        check.strict.click()
+        assert captured[0].items[0].parameters.quality==61
+        assert captured[0].items[0].preflight_error
+    finally:
+        controller.request_exit()
+        QTest.qWait(50)
+
 
 
 def test_queued_batches_snapshot_and_repeated_folder_names(qt_app,tmp_path):

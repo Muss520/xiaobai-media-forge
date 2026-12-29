@@ -24,6 +24,13 @@ def normalize_desktop(value):
     result=dict(value) if isinstance(value,dict) else {}
     if type(result.get('scale')) is not int or not 2<=result['scale']<=6:
         result['scale']=3
+    style=result.get('cat_style')
+    result['cat_style']=style if style in ('classic','bow','beret','sprout') else 'classic'
+    result['cat_outline']=result.get('cat_outline') if type(result.get('cat_outline')) is bool else False
+    position = result.get('position')
+    if not (isinstance(position, list) and len(position) == 2 and
+            all(type(n) is int and abs(n) < 1_000_000 for n in position)):
+        result.pop('position', None)
     for name in ('visible','show_progress','sounds','notifications'):
         result[name]=result.get(name) if type(result.get(name)) is bool else True
     if not isinstance(result.get('quick',{}),dict):
@@ -40,7 +47,7 @@ def normalize_desktop(value):
             mode=mode if mode in ('preserve','video','image','animation','both') else 'both'
             value['mode']=mode
             video=values.get('video_format','original_mov')
-            value['video_format']=video if video=='original_mov' or video in VIDEO_FORMATS else 'original_mov'
+            value['video_format']=video if isinstance(video,str) and (video=='original_mov' or video in VIDEO_FORMATS) else 'original_mov'
             allowed={'livp','folder'} if mode=='preserve' else VIDEO_FORMATS if mode=='video' else {'gif','webp','apng'} if mode=='animation' else IMAGE_FORMATS
             default='livp' if mode=='preserve' else 'mp4' if mode=='video' else 'gif' if mode=='animation' else 'png'
         else:

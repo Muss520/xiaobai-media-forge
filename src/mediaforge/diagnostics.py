@@ -103,8 +103,17 @@ def schedule_startup_check(app, window):
                 controller.open_play('ball');game=controller.play_dialog
                 game.start();game.play_click();game.session.advance(.75);game.play_click();ball_ok=game.session.score==1
                 game.grab().save(str(folder/'成品抛接球.png'))
+                controller.select_game('pairs')
+                assert game is controller.play_dialog and game.session.mode == 'pairs'
+                game.start()
+                game.session.cursor=0
+                game.play_click()
+                game.session.cursor=game.session.cards.index(game.session.cards[0],1)
+                game.play_click()
+                result['match_and_switch']=game.session.score == 1 and len(game.session.matched)==2
+                game.grab().save(str(folder/'成品记忆翻牌.png'))
                 controller.pet.set_state('receiving')
-                result['gameplay_and_cleanup']=wand_ok and pause_ok and ball_ok and controller.play_dialog is None and not game.timer.isActive()
+                result['gameplay_and_cleanup']=wand_ok and pause_ok and ball_ok and result['match_and_switch'] and controller.play_dialog is None and not game.timer.isActive()
                 controller.pet.set_state('idle');controller.preferences['sounds']=original_sounds;controller.sounds.apply_preferences()
                 window.set_ui_mode('advanced',False)
                 result['stable_toolbar']=True
@@ -234,7 +243,7 @@ class DesktopSmoke:
         import tempfile, time, sys, shutil, subprocess
         from pathlib import Path
         from PIL import Image
-        self.deadline = time.monotonic()+35
+        self.deadline = time.monotonic()+60
         try:
             self.temp = tempfile.TemporaryDirectory(prefix='desktop-smoke-',dir=runtime_home()/'temp')
             folder = Path(self.temp.name)
@@ -270,6 +279,16 @@ class DesktopSmoke:
                 assert not list(self.photo.parent.glob('转换结果*'))
                 self.report['mixed_drop_and_confirmation']=True
                 self.first_card=controller.dialog
+                self.first_card.review.click()
+                checklist=self.first_card.selection
+                assert checklist.filtered.rowCount()==3
+                checklist.search.setText('测试.png')
+                assert checklist.filtered.rowCount()==1
+                checklist.none.click()
+                assert len(checklist.model.checked)==2
+                checklist.back.click()
+                assert len(self.first_card.jobs)==3
+                self.report['feed_review_cancel']=True
                 controller.dialog.form.store.edit('live','mode','both')
                 controller.dialog.form.store.edit('live','format','jpg')
                 controller.dialog.name.setText('转换结果_实测')
@@ -289,8 +308,74 @@ class DesktopSmoke:
                 assert len({j.output.parent for j in jobs})==4
                 assert self.photo.read_bytes()==self.original
                 assert self.secondary.returncode==0
-                self.report.update(source_grouping_and_collision=True,original_unchanged=True,second_instance_reused=True,close_during_processing=True,passed=True)
+                self.report.update(source_grouping_and_collision=True,original_unchanged=True,
+                                   second_instance_reused=True,close_during_processing=True)
                 controller.show_window()
+                import sys, subprocess
+                from pathlib import Path
+                self.samples = Path(self.temp.name) / '批量测试 文件夹'
+                self.samples.mkdir()
+                for number in range(24):
+                    (self.samples/f'样片 {number:02d}.png').write_bytes(self.original)
+                command = [sys.executable] if getattr(sys,'frozen',False) else [sys.executable, str(resource_home()/'src/main.py')]
+                self.secondary = subprocess.Popen(command+[str(self.samples)],creationflags=subprocess.CREATE_NO_WINDOW)
+                self.stage = 3
+            elif self.stage == 3 and self.secondary.poll() is not None and not self.window.inspectors:
+                page = self.window.simple_page
+                if not any(j.path.parent == self.samples for j in self.window.jobs['image']):
+                    return
+                page.search.setText('样片 0')
+                page.list.selectAll()
+                if len(page.visible_pending()) != 10:
+                    raise AssertionError(f'筛选范围异常 {len(page.visible_pending())}')
+                page.select_scope()
+                if len(page.form.media_jobs) != 10:
+                    raise AssertionError('批量选择范围异常')
+                self.report.update(explorer_forwards_folder=True, imported=24, selected=10)
+                page.folder_name.setText('自定义结果')
+                page.start()
+                self.stage = 4
+            elif self.stage == 4 and not controller.active_worker and not controller.pending and not controller.checks:
+                page = self.window.simple_page
+                from PIL import Image
+                assert len(page.batch_jobs)==10 and all(j.status=='完成' for j in page.batch_jobs)
+                assert sum(j.path.parent==self.samples and j.status=='待处理' for j in self.window.jobs['image'])==14
+                for job in page.batch_jobs:
+                    assert job.path.read_bytes()==self.original
+                    assert job.output.parent.name=='自定义结果'
+                    with Image.open(job.output) as im:
+                        im.load()
+                        assert im.size == (80,60)
+                controller.show_tasks()
+                center=controller.task_center
+                center.refresh()
+                assert center.history.count()==3
+                center.close()
+                self.report.update(selected_only_exported=True, task_history=True)
+                self.preview_job = page.batch_jobs[0]
+                self.window.preview_current(self.preview_job)
+                self.stage=5
+            elif self.stage==5:
+                viewer=self.window.viewer
+                if viewer.a is None or viewer.b is None:
+                    return
+                # JPEG can shift even a solid colour. Check every displayed
+                # pixel against its own file, including which pane it belongs to.
+                from PIL import Image
+                from PySide6.QtGui import QImage
+                for side, frame, path in (('原件', viewer.a, self.preview_job.path),
+                                          ('成品', viewer.b, self.preview_job.output)):
+                    with Image.open(path) as image:
+                        decoded = image.convert('RGBA')
+                    pixels = frame.pixels.convertToFormat(QImage.Format_RGBA8888)
+                    assert (pixels.width(), pixels.height()) == decoded.size == (80, 60), side + '预览尺寸不一致'
+                    assert bytes(pixels.constBits()) == decoded.tobytes(), side + '预览像素与文件不符'
+                self.report['preview_pixels_per_file'] = True
+                viewer.grab().save(str(documents_home()/'成品预览对比.png'))
+                viewer.close()
+                self.stage=6
+            elif self.stage==6 and not self.window.viewer.readers:
+                self.report.update(original_result_viewer=True, passed=True)
                 self.end()
         except Exception as error:
             self.end(error)
@@ -298,7 +383,10 @@ class DesktopSmoke:
     def end(self,error=None):
         self.timer.stop()
         if error:
-            self.report.update(passed=False,error=str(error))
+            import traceback
+            failure = traceback.extract_tb(error.__traceback__)[-1] if error.__traceback__ else None
+            self.report.update(passed=False, error=str(error) or type(error).__name__,
+                               stage=self.stage, line=failure.lineno if failure else None)
         if hasattr(self,'secondary') and self.secondary.poll() is None:
             self.secondary.kill()
             self.secondary.wait()

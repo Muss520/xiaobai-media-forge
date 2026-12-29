@@ -6,9 +6,11 @@ from .paths import resource_home
 from .sound_catalog import CUES
 
 class SoundBank(QObject):
-    def __init__(self,preferences,parent=None):
+    def __init__(self,preferences,parent=None,disabled=False):
         super().__init__(parent);self.preferences=preferences;self.effects={}
         self.clock=time.monotonic;self.last_played={};self.last_voice=float('-inf');self.priority_until=0
+        if disabled:
+            return
         try:
             from PySide6.QtMultimedia import QSoundEffect
             root=resource_home()/'assets/sounds'

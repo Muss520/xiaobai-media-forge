@@ -1,5 +1,6 @@
 """Verify the frozen program contains the current mediaforge source bytecode."""
 import json
+import marshal
 from types import CodeType
 from PyInstaller.archive.readers import CArchiveReader
 from project_layout import DEV, DOCS, PORTABLE,EXE_NAME,VERSION
@@ -11,7 +12,10 @@ def normalized(code):
 
 pkg = CArchiveReader(str(PORTABLE/EXE_NAME))
 pyz = pkg.open_embedded_archive(next(name for name, entry in pkg.toc.items() if entry[-1]=='z'))
-checked=[]
+entry=DEV/'src'/'main.py'
+assert normalized(marshal.loads(pkg.extract('main'))) == normalized(compile(entry.read_bytes(),str(entry),'exec')), 'main'
+assert not any(key.startswith('zxing') for key in pyz.toc), 'Unexpected development decoder'
+checked=['main']
 for path in sorted((DEV/'src/mediaforge').rglob('*.py')):
     parts=list(path.relative_to(DEV/'src').with_suffix('').parts)
     if parts[-1]=='__init__': parts.pop()

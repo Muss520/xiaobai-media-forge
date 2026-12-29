@@ -25,6 +25,7 @@ class MediaInfo:
     color_transfer: str = ''
     bit_depth: int = 0
     metadata: dict = field(default_factory=dict)
+    mtime_ns: int = 0
 
 
 @dataclass(frozen=True)

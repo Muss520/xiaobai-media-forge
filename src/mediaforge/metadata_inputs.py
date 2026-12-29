@@ -8,12 +8,12 @@ from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabe
 from .metadata_fields import parse_coordinates
 
 CALENDAR_STYLE='''
-QWidget#metadataCalendar {background:#fcfbf7;border:1px solid #c8c1b2;border-radius:8px;}
+QWidget#metadataCalendar {background:#ffffff;border:1px solid #c1c1c1;border-radius:8px;}
 QWidget#calendarHeader {background:transparent;border:none;}
-QWidget#metadataCalendar QPushButton {padding:3px 8px;min-height:26px;min-width:24px;color:#474239;background:#f4f1e8;border:1px solid #d5cebf;border-radius:5px;}
-QWidget#metadataCalendar QComboBox,QWidget#metadataCalendar QSpinBox {padding:3px 6px;min-height:26px;background:#fcfbf7;border:1px solid #d5cebf;border-radius:5px;}
-QWidget#metadataCalendar QAbstractItemView {background:#fcfbf7;color:#34332f;selection-background-color:#686153;selection-color:#fffdf8;outline:0;border:none;}
-QWidget#metadataCalendar QLabel {background:transparent;border:none;color:#70695c;}
+QWidget#metadataCalendar QPushButton {padding:3px 8px;min-height:26px;min-width:24px;color:#424242;background:#f1f1f1;border:1px solid #cecece;border-radius:5px;}
+QWidget#metadataCalendar QComboBox,QWidget#metadataCalendar QSpinBox {padding:3px 6px;min-height:26px;background:#ffffff;border:1px solid #cecece;border-radius:5px;}
+QWidget#metadataCalendar QAbstractItemView {background:#ffffff;color:#242424;selection-background-color:#616161;selection-color:#fdfdfd;outline:0;border:none;}
+QWidget#metadataCalendar QLabel {background:transparent;border:none;color:#6a6a6a;}
 '''
 
 
@@ -42,7 +42,7 @@ class DateCalendar(QWidget):
         self.calendar=QCalendarWidget(); self.calendar.setLocale(QLocale(QLocale.Chinese,QLocale.China)); self.calendar.setNavigationBarVisible(False)
         self.calendar.setVerticalHeaderFormat(QCalendarWidget.NoVerticalHeader)
         self.calendar.setFirstDayOfWeek(Qt.Monday); self.calendar.setMinimumDate(QDate(1,1,1)); self.calendar.setMaximumDate(QDate(9999,12,31))
-        weekend=QTextCharFormat();weekend.setForeground(QColor('#897b68'))
+        weekend=QTextCharFormat();weekend.setForeground(QColor('#7d7d7d'))
         self.calendar.setWeekdayTextFormat(Qt.Saturday,weekend);self.calendar.setWeekdayTextFormat(Qt.Sunday,weekend)
         layout.addWidget(self.calendar)
         bottom=QHBoxLayout(); note=QLabel('选日期，保留时间和时区'); note.setWordWrap(True); bottom.addWidget(note,1)

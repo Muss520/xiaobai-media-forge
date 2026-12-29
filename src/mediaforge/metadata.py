@@ -159,14 +159,19 @@ def export_component(source,destination,options,index,cancel,progress):
         for key,value in edits:
             actual=after.get(key)
             if value=='' and actual is None:continue
+            if actual is None:
+                raise ValueError('写入后找不到字段：'+key)
             if str(actual)!=value:
                 from fractions import Fraction
                 try:
                     import math
                     equivalent=math.isclose(float(Fraction(str(actual))),float(Fraction(value)),rel_tol=1e-6,abs_tol=1e-8)
                 except (ValueError,TypeError):
-                    try:equivalent=isinstance(actual,list) and json.loads(value)==actual
-                    except ValueError:equivalent=False
+                    try:
+                        expected = json.loads(value)
+                        equivalent = (isinstance(expected, list) and equivalent_value(key, actual, expected))
+                    except ValueError:
+                        equivalent = False
                 if not equivalent and key.endswith(':GPSCoordinates'):
                     from .metadata_fields import parse_coordinates
                     try:
@@ -207,8 +212,16 @@ def write_sidecar(path,edits,cancel):
 
 
 def equivalent_value(key,actual,expected):
+    if actual is None or expected is None:
+        return actual is expected
+    if isinstance(expected,list):
+        # ExifTool -j returns a scalar for one list element and an array for
+        # several. Preserve the value, order and multiplicity during comparison.
+        if isinstance(actual,list):
+            return actual == expected
+        return (key in {'XMP-dc:Creator','XMP-dc:Subject','IPTC:Keywords'}
+                and len(expected)==1 and actual == expected[0])
     if actual==expected or str(actual)==str(expected):return True
-    if isinstance(expected,list):return actual==expected
     from fractions import Fraction
     import math
     try:return math.isclose(float(Fraction(str(actual))),float(Fraction(str(expected))),rel_tol=1e-6,abs_tol=1e-8)
@@ -221,7 +234,7 @@ def sidecar_edits(options,index):
 
 def process_metadata(job,options,destination,cancel,progress):
     if job.inputs or job.path.suffix.lower()=='.livp':
-        stage=destination.with_name('.'+destination.name+'.'+uuid.uuid4().hex+'.partial')
+        stage=destination.with_name('.'+uuid.uuid4().hex+'.partial')
         # Cleanup is owned only after exclusive creation succeeds.
         stage.mkdir()
         try:
@@ -240,7 +253,7 @@ def process_metadata(job,options,destination,cancel,progress):
         finally:
             if stage.exists():shutil.rmtree(stage)
     if sidecar_edits(options,0):
-        stage=destination.with_name('.'+destination.name+'.'+uuid.uuid4().hex+'.metadata-stage')
+        stage=destination.with_name('.'+uuid.uuid4().hex+'.metadata-stage')
         stage.mkdir()
         published=None
         try:

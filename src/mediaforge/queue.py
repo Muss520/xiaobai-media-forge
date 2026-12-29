@@ -5,12 +5,12 @@ from PySide6.QtCore import QThread, Signal
 from .images import process_image, Cancelled
 from .video import process_video, detect_hardware, build_command
 from .models import Job, VideoOptions, LiveOptions
-from .paths import reserve_output, check_output_directory
-from .probe import probe
+from .paths import reserve_output, check_output_directory, reserve_named, bounded_stem
+from .probe import probe, current_info
 
 
 class BatchWorker(QThread):
-    updated = Signal(str, str, int, str, object, int)
+    updated = Signal(str, str, int, str, object, object)
     summary = Signal(int, int, int)
 
     def __init__(self, jobs, options, output: Path):
@@ -21,7 +21,9 @@ class BatchWorker(QThread):
         self.request = None
         self.cancel_all = threading.Event()
         self.cancel_current = threading.Event()
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
+        self.paused = False
+        self.waiting = False
         self._active = False
 
     @classmethod
@@ -32,33 +34,61 @@ class BatchWorker(QThread):
         worker.request = request
         return worker
 
-    def prepare_folders(self):
-        mapping = {}
-        for item in self.request.items:
-            if item.folder in mapping:
-                continue
-            folder = item.folder
-            if item.sibling:
-                i = 0
-                while True:
-                    candidate = folder if not i else folder.with_name(folder.name + f'_{i}')
-                    try:
-                        candidate.mkdir()
-                        folder = candidate
-                        break
-                    except FileExistsError:
-                        i += 1
-                    except OSError as error:
-                        mapping[item.folder] = error
-                        break
-            if item.folder not in mapping:
-                mapping[item.folder] = folder
-        return mapping
+    def set_paused(self, paused):
+        """Pause only at a file boundary. Never suspend a codec mid-write."""
+        with self._lock:
+            self.paused = bool(paused) and not self.cancel_all.is_set()
+            self._lock.notify_all()
+
+    def _begin_item(self):
+        with self._lock:
+            self.waiting = self.paused
+            self._lock.wait_for(lambda: not self.paused or self.cancel_all.is_set())
+            self.waiting = False
+            self.cancel_current.clear()
+            self._active = not self.cancel_all.is_set()
+            return self._active
+
+    def _destination_folder(self, item):
+        if item.folder in self._folders:
+            return self._folders[item.folder]
+        folder = item.folder
+        if item.sibling:
+            i = 0
+            while True:
+                if self.cancel_current.is_set():
+                    raise Cancelled()
+                candidate = folder if not i else folder.with_name(folder.name + f'_{i}')
+                try:
+                    candidate.mkdir()
+                    folder = candidate
+                    self._created.add(folder)
+                    break
+                except FileExistsError:
+                    i += 1
+        check_output_directory(folder)
+        self._folders[item.folder] = folder
+        return folder
+
+    @staticmethod
+    def _cleanup(job, destination):
+        if not destination:
+            return
+        try:
+            if destination.is_dir():
+                destination.rmdir()
+            else:
+                destination.unlink(missing_ok=True)
+        except OSError as error:
+            logging.warning('无法清理任务暂存文件 %s', destination, exc_info=True)
+            job.error += f'\n临时结果清理失败，请检查文件占用情况。{error}'
 
     def cancel(self, all_jobs=True):
         with self._lock:
             if all_jobs:
                 self.cancel_all.set()
+                self.paused = False
+                self._lock.notify_all()
             if self._active:
                 self.cancel_current.set()
 
@@ -67,7 +97,8 @@ class BatchWorker(QThread):
 
     def run(self):
         completed = failed = cancelled = 0
-        folders = self.prepare_folders() if self.request else {}
+        self._folders = {}
+        self._created = set()
         try:
             if not self.request:
                 check_output_directory(self.output)
@@ -78,19 +109,14 @@ class BatchWorker(QThread):
             self.summary.emit(0, len(self.jobs), 0)
             return
         for index, job in enumerate(self.jobs):
-            with self._lock:
-                self.cancel_current.clear()
-                self._active = True
-                stopping = self.cancel_all.is_set()
-            if stopping:
+            job.progress, job.error, job.output_size, job.output = 0, '', 0, None
+            job.outputs, job.error_category, job.metadata_report = (), '', []
+            if not self._begin_item():
                 job.status, job.error = '已取消', '批次已取消'
                 cancelled += 1
                 self.notify(job)
-                with self._lock:
-                    self._active = False
                 continue
             destination = None
-            job.progress, job.error, job.output_size, job.output = 0, '', 0, None
             try:
                 job.status = '处理中'
                 self.notify(job)
@@ -99,29 +125,15 @@ class BatchWorker(QThread):
                     if item.preflight_error:
                         raise ValueError(item.preflight_error)
                     self.options = item.parameters
-                    folder = folders[item.folder]
-                    if isinstance(folder, Exception):
-                        raise folder
-                    self.output = folder
-                    check_output_directory(self.output)
+                    self.output = self._destination_folder(item)
                 job.parameters = self.options
                 from .metadata import MetadataOptions,process_metadata
                 if isinstance(self.options,MetadataOptions):
-                    if job.inputs or job.path.suffix.lower()=='.livp':
-                        count=0
-                        while True:
-                            destination=self.output/(job.path.stem+'_信息副本'+(f'_{count}' if count else ''))
-                            try:destination.mkdir(); break
-                            except FileExistsError:count+=1
-                    else:
-                        count=0
-                        while True:
-                            destination=self.output/(job.path.stem+'_信息副本'+(f'_{count}' if count else '')+job.path.suffix)
-                            if self.options.supplements and destination.with_name(destination.name+'.xmp').exists():count+=1; continue
-                            try:
-                                with destination.open('xb'):pass
-                                break
-                            except FileExistsError:count+=1
+                    grouped = bool(job.inputs) or job.path.suffix.lower() == '.livp'
+                    destination = reserve_named(
+                        self.output, bounded_stem(job.path.stem, 160) + '_信息副本',
+                        '' if grouped else job.path.suffix, directory=grouped,
+                        sidecar=not grouped and bool(self.options.supplements), cancel=self.cancel_current)
                     def metadata_progress(value):
                         job.progress=value; self.notify(job)
                     job.outputs,job.metadata_report=process_metadata(job,self.options,destination,self.cancel_current,metadata_progress)
@@ -132,15 +144,9 @@ class BatchWorker(QThread):
                     from .live import inspect_live, process_live
                     job.info = inspect_live(job.path, job.inputs, self.cancel_current)
                     if self.options.format == 'folder' or self.options.mode == 'both':
-                        counter = 0
-                        while True:
-                            suffix = '' if not counter else f'_{counter}'
-                            destination = self.output / (job.path.stem + ('_照片与视频' if self.options.mode=='both' else '_live') + suffix)
-                            try:
-                                destination.mkdir()
-                                break
-                            except FileExistsError:
-                                counter += 1
+                        label = '_照片与视频' if self.options.mode == 'both' else '_live'
+                        destination = reserve_named(self.output, bounded_stem(job.path.stem, 160) + label,
+                                                    directory=True, cancel=self.cancel_current)
                     else:
                         destination = reserve_output(job.path, self.output, self.options.format)
                     def live_progress(value):
@@ -150,7 +156,7 @@ class BatchWorker(QThread):
                     job.output, job.output_size, job.status = destination, sum(p.stat().st_size for p in job.outputs), '完成'
                     completed += 1
                     continue
-                job.info = probe(job.path)
+                job.info = current_info(job, self.cancel_current)
                 if (job.info.kind == 'video') != isinstance(self.options, VideoOptions):
                     raise ValueError('任务类型与所选参数不一致')
                 destination = reserve_output(job.path, self.output, self.options.format)
@@ -168,34 +174,24 @@ class BatchWorker(QThread):
             except Cancelled:
                 job.status, job.error = '已取消', '任务已取消，可再次开始'
                 cancelled += 1
-                if destination:
-                    if destination.is_dir():
-                        destination.rmdir()
-                    else:
-                        destination.unlink(missing_ok=True)
+                self._cleanup(job, destination)
             except Exception as error:
                 logging.exception('处理失败：%s', job.path)
-                job.status, job.error = '失败', str(error)
+                from .compatibility import explain_system_error
+                job.status, job.error = '失败', explain_system_error(error)
                 from .preflight import classify_error
                 job.error_category = classify_error(str(error))
                 failed += 1
-                if destination:
-                    if destination.is_dir():
-                        destination.rmdir()
-                    else:
-                        destination.unlink(missing_ok=True)
+                self._cleanup(job, destination)
             finally:
                 with self._lock:
                     self._active = False
                 self.notify(job)
-        if self.request:
-            for folder in folders.values():
-                if isinstance(folder, Path):
-                    try:
-                        if any(item.sibling for item in self.request.items if folders.get(item.folder) == folder):
-                            folder.rmdir()  # Only empty folders created for this batch.
-                    except OSError:
-                        pass
+        for folder in self._created:
+            try:
+                folder.rmdir()  # Only remove empty result folders that we created.
+            except OSError:
+                pass
         self.summary.emit(completed, failed, cancelled)
 
 
@@ -217,12 +213,12 @@ class Inspector(QThread):
                     from .live import inspect_live
                     info = inspect_live(job.path, job.inputs, self.cancel_event)
                 else:
-                    info = probe(job.path)
+                    info = probe(job.path, self.cancel_event)
                 self.inspected.emit(job.id, info, '')
                 if not self.cancel_event.is_set():
                     try:
                         from .previews import thumbnail
-                        self.thumbnail.emit(job.id, thumbnail(job))
+                        self.thumbnail.emit(job.id, thumbnail(job, self.cancel_event))
                     except Exception:
                         logging.debug('缩略图不可用：%s', job.path, exc_info=True)
             except Exception as error:

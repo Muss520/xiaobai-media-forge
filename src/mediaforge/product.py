@@ -1,7 +1,7 @@
 """Public branding; internal configuration and instance identity remain stable."""
 NAME = '小白媒体工坊'
-VERSION = '3.8.0'
-DISPLAY_VERSION = '3.8'
+VERSION = '4.0.0'
+DISPLAY_VERSION = '4.0'
 AUTHOR = '沐'
 EMAIL = '2504542766@QQ.COM'
 EXE_NAME = NAME + '.exe'

@@ -208,6 +208,12 @@ def test_retry_keeps_each_orientation_and_output_folder(qt_app,tmp_path,monkeypa
         captured=[]; monkeypatch.setattr(c,'enqueue',captured.append)
         c.show_result(request,0,2,0)
         next(w for w in c.feedback.findChildren(QPushButton) if w.text()=='按本次需求重试').click()
+        from PySide6.QtTest import QTest
+        for _ in range(300):
+            if c.checks and c.checks[0].details_ready: break
+            QTest.qWait(12)
+        assert c.checks[0].details_ready and len(c.checks[0].findings)==2
+        c.checks[0].strict.click()
         assert [(i.parameters.width,i.parameters.height) for i in captured[0].items]==[(1920,1080),(1080,1920)]
         assert all(i.folder==tmp_path/'指定目录' for i in captured[0].items)
     finally:c.request_exit()

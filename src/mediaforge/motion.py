@@ -5,6 +5,21 @@ from PySide6.QtWidgets import QProgressBar, QGraphicsOpacityEffect, QPushButton,
 from shiboken6 import isValid
 
 
+class ScrollGuard(QObject):
+    """Scroll over forms normally. Editing a value by wheel is deliberate (Ctrl)."""
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel:
+            from PySide6.QtCore import Qt
+            from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QSlider
+            if isinstance(obj, (QAbstractSpinBox, QComboBox, QSlider)):
+                if isinstance(obj, QComboBox) and obj.view().isVisible():
+                    return False
+                if not (obj.hasFocus() and event.modifiers() & Qt.ControlModifier):
+                    event.ignore()
+                    return True
+        return False
+
+
 class Motion(QObject):
     def __init__(self, parent):
         super().__init__(parent)
@@ -61,6 +76,8 @@ class Motion(QObject):
 
     def watch_buttons(self, root):
         for button in root.findChildren(QPushButton):
+            if button.property('selfPainted') or button.objectName() in ('headerAction','qrPreview'):
+                continue
             button.installEventFilter(self)
             if not button.property('motionWatched'):
                 button.setProperty('motionWatched',True)
@@ -80,12 +97,19 @@ class Motion(QObject):
             if old:
                 old.stop(); old.deleteLater()
             primary=obj.objectName()=='primary' or obj.isCheckable() and obj.isChecked()
-            normal=QColor('#3c3b35' if primary else '#faf9f5')
-            hover=QColor('#55534b' if primary else '#eeece4')
+            normal=QColor('#202020' if primary else '#ffffff')
+            hover=QColor('#535353' if primary else '#ececec')
             target=hover if event.type()==QEvent.Enter else normal
-            if self.reduced:
-                obj.setStyleSheet('' if event.type()==QEvent.Leave else f'background-color:{target.name()};')
+            if self.reduced or obj.isCheckable():
+                # QSS owns the instantaneous state. Never remove a widget's local style.
+                return False
             else:
+                if obj.property('restSheet') is None:
+                    obj.setProperty('restSheet',obj.styleSheet())
+                base = obj.property('restSheet') or ''
+                if '{' in base:
+                    obj.setProperty('restSheet',None)
+                    return False
                 animation=QVariantAnimation(self)
                 animation.setDuration(180); animation.setEasingCurve(QEasingCurve.OutCubic)
                 animation.setStartValue(obj.property('hoverColor') or normal)
@@ -93,12 +117,15 @@ class Motion(QObject):
                 def update(color):
                     if not isValid(obj):return
                     obj.setProperty('hoverColor',color)
-                    obj.setStyleSheet(f'background-color:{color.name()};')
+                    obj.setStyleSheet(base+f'\nbackground-color:{color.name()};')
                 animation.valueChanged.connect(update)
                 def done():
                     if self.animations.get(key) is animation:
                         self.animations.pop(key,None)
-                        if isValid(obj):obj.setStyleSheet('')
+                        if isValid(obj):
+                            obj.setStyleSheet(base)
+                            obj.setProperty('restSheet',None)
+                            obj.setProperty('hoverColor',None)
                     animation.deleteLater()
                 animation.finished.connect(done)
                 self.animations[key]=animation
@@ -107,7 +134,10 @@ class Motion(QObject):
             old=self.animations.pop((obj,b'hover'),None)
             if old:
                 old.stop(); old.deleteLater()
-            obj.setStyleSheet('')
+            if obj.property('restSheet') is not None:
+                obj.setStyleSheet(obj.property('restSheet'))
+                obj.setProperty('restSheet',None)
+                obj.setProperty('hoverColor',None)
         return False
 
 
@@ -142,7 +172,7 @@ class TaskProgress(SmoothProgress):
         painter=QPainter(self); painter.setRenderHint(QPainter.Antialiasing)
         width=max(4,self.width()-20);text_height=self.fontMetrics().height()+4; top=max(2,(self.height()-text_height-14)/2)
         rect=QRectF(10,top,width,6)
-        painter.setPen(Qt.NoPen); painter.setBrush(QColor('#e7e2d6')); painter.drawRoundedRect(rect,3,3)
-        painter.setBrush(QColor('#8d9c86' if self.status=='完成' else '#b77b69' if self.status=='失败' else '#9a9381'))
+        painter.setPen(Qt.NoPen); painter.setBrush(QColor('#e2e2e2')); painter.drawRoundedRect(rect,3,3)
+        painter.setBrush(QColor('#979797' if self.status=='完成' else '#868686' if self.status=='失败' else '#939393'))
         fill=QRectF(rect); fill.setWidth(width*self.value()/100); painter.drawRoundedRect(fill,3,3)
-        painter.setPen(QColor('#676155')); painter.drawText(QRectF(4,top+10,self.width()-8,text_height),Qt.AlignCenter,f'{self.status} · {self.value()}%')
+        painter.setPen(QColor('#616161')); painter.drawText(QRectF(4,top+10,self.width()-8,text_height),Qt.AlignCenter,f'{self.status} · {self.value()}%')
